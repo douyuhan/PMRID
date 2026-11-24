@@ -3,3 +3,6 @@
 dataset/*
 !dataset/*.py
 data_output/*
+golden_out/*
+models/*
+!models/*.py
