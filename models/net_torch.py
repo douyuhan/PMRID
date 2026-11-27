@@ -104,15 +104,52 @@ class DecoderBlock(nn.Module):
         return x
 
 
+class SubPixelUpsample(nn.Module):
+    """2x upsample, mathematically equivalent to
+    nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2, padding=0).
+
+    ConvTranspose2d with kernel_size == stride and no padding has zero spatial overlap
+    between neighboring output blocks -- each 2x2 output block is produced from exactly
+    one input pixel, i.e. it's just 4 independent pointwise (channel-mixing) maps, one
+    per sub-pixel position, interleaved into the upsampled grid. That interleaving is
+    exactly what PixelShuffle does, so a plain Conv2d(in, out*4, kernel_size=1) +
+    PixelShuffle(2) reproduces it exactly (see `from_conv_transpose`), while mapping
+    onto hardware as an ordinary pointwise conv + a pure data-movement op instead of a
+    ConvTranspose -- see PMRID_arch_mod.md 方案A (ConvTranspose measured at 99.6% wait /
+    bandwidth-bound on the target AI SoC).
+    """
+
+    def __init__(self, in_channels: int, out_channels: int):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels * 4, kernel_size=1, stride=1, padding=0, bias=True)
+        self.shuffle = nn.PixelShuffle(upscale_factor=2)
+        self.out_channels = out_channels
+
+    def forward(self, x):
+        return self.shuffle(self.conv(x))
+
+    @classmethod
+    def from_conv_transpose(cls, ct: nn.ConvTranspose2d) -> 'SubPixelUpsample':
+        assert tuple(ct.kernel_size) == (2, 2) and tuple(ct.stride) == (2, 2) and tuple(ct.padding) == (0, 0)
+        in_channels, out_channels = ct.weight.shape[0], ct.weight.shape[1]
+        module = cls(in_channels, out_channels)
+        with torch.no_grad():
+            # ct.weight: (Cin, Cout, 2, 2) -> (Cout*4, Cin, 1, 1), oc = co*4 + kh*2 + kw
+            new_weight = ct.weight.permute(1, 2, 3, 0).reshape(out_channels * 4, in_channels, 1, 1).contiguous()
+            new_bias = ct.bias.reshape(out_channels, 1).expand(out_channels, 4).reshape(-1).contiguous()
+            module.conv.weight.copy_(new_weight)
+            module.conv.bias.copy_(new_bias)
+        return module
+
+
 class DecoderStage(nn.Module):
 
     def __init__(self, in_channels: int, skip_in_channels: int, out_channels: int):
         super().__init__()
 
         self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3)
-        self.upsample = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2, padding=0)
+        self.upsample = SubPixelUpsample(in_channels, out_channels)
         self.proj_conv = Conv2D(skip_in_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=True)
-        # M.init.msra_normal_(self.upsample.weight, mode='fan_in', nonlinearity='linear')
 
     def forward(self, inputs):
         inp, skip = inputs
