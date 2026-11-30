@@ -104,41 +104,49 @@ class DecoderBlock(nn.Module):
         return x
 
 
-class SubPixelUpsample(nn.Module):
-    """2x upsample, mathematically equivalent to
-    nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2, padding=0).
+class ResizeUpsample(nn.Module):
+    """2x upsample replacing nn.ConvTranspose2d(in, out, kernel_size=2, stride=2),
+    via a 1x1 conv (channel mixing) followed by nearest-neighbor resize.
 
-    ConvTranspose2d with kernel_size == stride and no padding has zero spatial overlap
-    between neighboring output blocks -- each 2x2 output block is produced from exactly
-    one input pixel, i.e. it's just 4 independent pointwise (channel-mixing) maps, one
-    per sub-pixel position, interleaved into the upsampled grid. That interleaving is
-    exactly what PixelShuffle does, so a plain Conv2d(in, out*4, kernel_size=1) +
-    PixelShuffle(2) reproduces it exactly (see `from_conv_transpose`), while mapping
-    onto hardware as an ordinary pointwise conv + a pure data-movement op instead of a
-    ConvTranspose -- see PMRID_arch_mod.md 方案A (ConvTranspose measured at 99.6% wait /
-    bandwidth-bound on the target AI SoC).
+    NOT a lossless reparameterization (unlike the PixelShuffle-based SubPixelUpsample
+    tried first -- see PMRID_arch_mod.md 第11节): `light`'s compiler has no DepthToSpace
+    support at all (confirmed by an actual `lightc compile` failure), while ONNX `Resize`
+    (`star.resize`) is in its supported-op list -- so this needs fine-tuning, not a pure
+    weight conversion, but it is the path that's actually known to compile. See 第12节.
+
+    Conv is applied BEFORE the resize (at the lower resolution), not after: for a 1x1
+    conv and nearest-neighbor resize, both are linear operators in different domains
+    (channel vs. spatial) that commute, so the output is identical either order -- doing
+    the conv first operates on 4x fewer pixels, which is strictly cheaper.
     """
 
     def __init__(self, in_channels: int, out_channels: int):
         super().__init__()
-        self.conv = nn.Conv2d(in_channels, out_channels * 4, kernel_size=1, stride=1, padding=0, bias=True)
-        self.shuffle = nn.PixelShuffle(upscale_factor=2)
-        self.out_channels = out_channels
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=1, padding=0, bias=True)
+        self.upsample = nn.Upsample(scale_factor=2, mode='nearest')
 
     def forward(self, x):
-        return self.shuffle(self.conv(x))
+        return self.upsample(self.conv(x))
 
     @classmethod
-    def from_conv_transpose(cls, ct: nn.ConvTranspose2d) -> 'SubPixelUpsample':
-        assert tuple(ct.kernel_size) == (2, 2) and tuple(ct.stride) == (2, 2) and tuple(ct.padding) == (0, 0)
-        in_channels, out_channels = ct.weight.shape[0], ct.weight.shape[1]
+    def from_conv_transpose_avg_tensors(cls, ct_weight: torch.Tensor, ct_bias: torch.Tensor) -> 'ResizeUpsample':
+        """Approximate (NOT exact, unlike SubPixelUpsample.from_conv_transpose) warm-start,
+        from a ConvTranspose2d(kernel_size=2, stride=2)'s raw weight/bias tensors: average
+        its 4 per-sub-position channel-mixing matrices into one. This can't reproduce the
+        per-sub-position variation a real ConvTranspose2d learned (that capability doesn't
+        exist in a shared-weight resize-conv at all), but it's a much better starting point
+        for fine-tuning than random init -- it starts from the network's already-learned
+        *average* channel-mixing strength instead of from scratch.
+        """
+        assert ct_weight.dim() == 4 and ct_weight.shape[2:] == (2, 2), \
+            f'expected ConvTranspose2d(kernel_size=2) weight (Cin, Cout, 2, 2), got {tuple(ct_weight.shape)}'
+        in_channels, out_channels = ct_weight.shape[0], ct_weight.shape[1]
         module = cls(in_channels, out_channels)
         with torch.no_grad():
-            # ct.weight: (Cin, Cout, 2, 2) -> (Cout*4, Cin, 1, 1), oc = co*4 + kh*2 + kw
-            new_weight = ct.weight.permute(1, 2, 3, 0).reshape(out_channels * 4, in_channels, 1, 1).contiguous()
-            new_bias = ct.bias.reshape(out_channels, 1).expand(out_channels, 4).reshape(-1).contiguous()
-            module.conv.weight.copy_(new_weight)
-            module.conv.bias.copy_(new_bias)
+            # ct_weight: (Cin, Cout, 2, 2) -> mean over (kh, kw) -> (Cout, Cin, 1, 1)
+            avg_weight = ct_weight.mean(dim=(2, 3)).permute(1, 0).unsqueeze(-1).unsqueeze(-1).contiguous()
+            module.conv.weight.copy_(avg_weight)
+            module.conv.bias.copy_(ct_bias.clone())
         return module
 
 
@@ -148,7 +156,7 @@ class DecoderStage(nn.Module):
         super().__init__()
 
         self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3)
-        self.upsample = SubPixelUpsample(in_channels, out_channels)
+        self.upsample = ResizeUpsample(in_channels, out_channels)
         self.proj_conv = Conv2D(skip_in_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=True)
 
     def forward(self, inputs):

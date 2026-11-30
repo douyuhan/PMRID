@@ -266,7 +266,19 @@ class DataAug:
         k_t = torch.as_tensor(k, dtype=torch.float32, device=self.device).reshape(-1, 1, 1, 1)
         b_t = torch.as_tensor(b, dtype=torch.float32, device=self.device).reshape(-1, 1, 1, 1)
 
-        shot_noisy = torch.poisson((img / k_t).clamp(0, 1)) * k_t
+        # The Poisson rate img/k_t is NOT generally <=1: img lives in [0, camera_value_scale]
+        # (~0-959 for the Reno 10x defaults, confirmed by both this function's own docstring
+        # and by k_sigma() using the exact same camera_value_scale-scaled tensors), while k_t
+        # is only ~0.5-15 over the calibrated ISO range -- so img/k_t commonly reaches into the
+        # hundreds for any non-trivial brightness. An upper clamp of 1 here (as this line
+        # previously read: `.clamp(0, 1)`) was confirmed (on the JDD branch, see that branch's
+        # history) to crush the Poisson rate to ~1 for virtually every non-near-black pixel,
+        # making shot_noisy ~= Poisson(1)*k_t -- essentially independent of img's actual value,
+        # i.e. not noise added to the image but a near-total replacement of it with noise. This
+        # branch (`pmrid_arch_mod`) forked before that fix landed, so it carried the bug until
+        # now -- ported over with only the (still necessary, to keep the Poisson rate
+        # non-negative) lower bound kept.
+        shot_noisy = torch.poisson((img / k_t).clamp(min=0)) * k_t
         read_noisy = torch.randn(img.shape, device=self.device) * torch.sqrt(b_t)
         noisy = shot_noisy + read_noisy
         noisy = torch.round(noisy)
