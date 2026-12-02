@@ -286,3 +286,254 @@ star.split, star.squeeze, star.sub, star.transpose, star.unsqueeze, star.where
 | 提早下采样，用 explicit SpaceToDepth/PixelUnshuffle | 高 | 和 DepthToSpace 同一类，不在列表里 |
 | 提早下采样，改用 stride=2 卷积实现 | 低 | encoder 本来就全是 stride=2 卷积做下采样 |
 | ShiftNet 式 shift（方案 C） | 待查 | 如果用 `star.pad`+`star.slice` 实现，两者都支持，可能可行；如果是专门的 shift 算子，不行 |
+
+## 13. 方案A 第二次尝试：Resize + 1×1 卷积（记录于 2026-11-27）——实现与 smoke test 验证，尚未做真实训练
+
+第 11 节的 PixelShuffle 方案改走 `nn.Upsample(mode='nearest') + Conv2d(1x1)`，按第 12 节的方法论，先做了编译前的算子预检查，再动代码。
+
+### 预检查（投入训练前）
+
+导出新架构的随机权重小图，核对节点类型：`Conv`（92）、`Relu`（35）、`Add`（22）、`Resize`（4）、`Constant`（4，Resize 的 scale 参数）——全部能对应到 `light` 55 个支持算子里的 `star.conv2d`/`star.relu`/`star.add`/`star.resize`/`star.const`，没有陌生算子。这只是按算子名字静态核对，不是真正跑一次 `lightc compile`，但至少排除了"又跑完训练才发现编译不过"的风险。
+
+### 实现
+
+- `models/net_torch.py::ResizeUpsample`：`Conv2d(in, out, kernel_size=1)` 在前（低分辨率，计算量小 4 倍）+ `nn.Upsample(scale_factor=2, mode='nearest')` 在后。1×1 卷积和最近邻 resize 都是线性算子（分别作用在通道维和空间维），两者可交换，所以谁先谁后结果完全一样——选择"先 conv 后 resize"纯粹是为了省计算量，不影响正确性。
+- **这次不是无损重参数化**（最近邻插值和 ConvTranspose2d 是不同的函数），所以新增了 `ResizeUpsample.from_conv_transpose_avg_tensors`：把旧 `ConvTranspose2d` 4 个子像素位置各自的通道混合矩阵取平均，作为新 conv 的**近似热启动初始化**（不是精确转换，只是比随机初始化更好的起点）。
+- 新增 `train_resize_upsample_pytorch.py`：加载 `--init-ckp`（旧架构 checkpoint），除了 4 个 `dec{1..4}.upsample.conv` 全部冻结，只微调这 4 个新模块——范围刻意收窄，不是全网络重训，延续本项目 QAT/JDD 一贯"热启动+窄范围微调"的做法。
+
+### 验证结果（plumbing，尚未是质量结果）
+
+- 2 epoch smoke test（`dataset/SID_Sony_raw`，batch_size=2，`--output-shape 256 256`）：`trainable params` 列表正确（只有 8 个 upsample.conv 张量）、loss 有限、无报错。
+- 保存的 checkpoint `strict=True` 加载进 `Network()` 成功，前向传播输出形状正确、无 NaN。
+
+### 还没做的部分（smoke test 阶段，已解决——见第14节）
+
+- ~~还没有跑真正的训练~~ → 已跑，见第14节。
+- ~~编译正确性仍然只是静态算子名字核对，没有真正跑 `lightc compile`~~ → ai_vp 侧已确认 `lightc compile` 能编译过（用户口头确认，2026-11-27）。
+
+## 14. 方案A 第二次尝试：真实训练结果（记录于 2026-11-27）
+
+ai_vp 侧确认 `lightc compile` 能编译通过第13节的预检查图之后，跑了真正的训练。
+
+### 训练配置
+
+`train_resize_upsample_pytorch.py --data-dir dataset/SID_Sony_raw --init-ckp models/torch_pretrained.ckp --batch-size 4 --learning-rate 1e-4 --num-epoch 20 --ckp-dir models/checkpoints_resize_upsample`——沿用 QAT 一贯的"真实数据、窄范围微调"思路：数据用 `dataset/SID_Sony_raw`（231 张干净图，Sony 传感器，不是 Reno 10x——仓库里没有 Reno 10x 的干净训练图，这和历史上 QAT 训练用的是同一个数据集），只有 `--learning-rate`（1e-4，QAT 是 1e-5）和可训练参数范围（只有 4 个新 `upsample.conv`，而不是 QAT 那种全网络 fake-quant 微调）不同。
+
+**训练速度远超预期**：因为只有8个小张量需要梯度，反向传播在到达 decoder 之后就不需要再往 encoder 方向传了（encoder 没有可训练参数），20 个 epoch 在这台 CPU-only 机器上几分钟就跑完，不需要像 JDD 训练那样搭配自愈式 PowerShell 长跑脚本。
+
+### 结果
+
+- **Loss 曲线**：非单调（和本项目其他微调一致的"噪声平台期"形状），最佳是 `epoch_best_5`（loss 7.95），epoch 6 之后在 8~11 区间反复震荡，没有进一步系统性下降。
+- **PSNR/SSIM**（`dataset/benchmark/benchmark.json`，`epoch_best_5.ckp`）：**mean PSNR 38.31dB / mean SSIM 0.9195**，对比第11节无损重参数化版本的基准 **39.99dB / 0.9357**——真实下降约 1.7dB / 0.016，不是误差噪声，是这次微调本身的代价（最近邻插值不是无损操作，且只热启动平均初始化、只训了6个有效epoch、训练数据和 benchmark 评测数据不是同一传感器）。
+- **`tile_infer.py --compare-full`**（`dataset/test` 8 张图）：mean abs diff 1.4e-3~5.3e-3，比第11节版本（0.7e-3~2.5e-3）高约 2 倍，同量级，没有结构性异常。
+- **视觉检查**：对比同一张图在"无损重参数化版本"和"这次 resize+conv 版本"下的输出（停车场场景、车牌文字），**没有看到最近邻插值常见的棋盘纹/块状伪影**，两版本肉眼观感接近，细节都清晰——PSNR/SSIM 的差距没有在视觉上表现为明显的质量劣化，更像是整体轻微的精度损失而非局部伪影。
+- **ONNX 导出**（`export_onnx.py --dtype fp16`）：节点类型和预检查图一致（`Conv`/`Relu`/`Add`/`Resize`/`Constant`，fp16 额外带 `Cast`），没有 `ConvTranspose`/`DepthToSpace`，和第13节的预检查结构一致。
+
+### 结论与待定事项
+
+- 这次改动**在 PyTorch/ONNX 层面已经完整走通并通过编译确认**，相比第11节的 PixelShuffle 方案，代价是真实的 PSNR/SSIM 下降（~1.7dB），换来的是能在真实硬件上部署。
+- **用户肉眼检查后认为这个质量损失不可接受**：平坦区域残留噪声明显——这个判断是对的，但根因不是架构/训练参数，是数据管线里一个遗留 bug，见第15节。
+
+## 15. 发现并修复一个遗留的噪声合成 bug，重新训练（记录于 2026-11-27）
+
+第14节训出来的 checkpoint，用户肉眼检查后反馈"平坦区域噪声没有去除干净，残留非常明显"，判断这个质量损失不可接受。排查后发现：这条分支（`pmrid_arch_mod`）是从 `df989b1`（早于 JDD 开发线）fork 出来的，**没有带上 JDD 分支上已经修复过的一个 `dataset/training_pytorch.py::DataAug.add_noise` bug**：
+
+```python
+shot_noisy = torch.poisson((img / k_t).clamp(0, 1)) * k_t   # 这条分支上残留的旧代码
+```
+
+`img` 的取值范围是 `[0, camera_value_scale]`（~0-959），`k_t` 只有 ~0.5-15，所以 `img/k_t` 对绝大多数非近黑像素都会到几十上百，被这个上界 `clamp(0,1)` 夹到 1 之后，合成出来的"噪声图"变成几乎和原图无关的 `Poisson(1)*k_t`——不是"加噪声"，是"几乎用噪声替换图像"。这个 bug 在 JDD 开发过程中已经被发现并修复（只保留下界 `clamp(min=0)`），但这条分支独立于 JDD 那条线开发，没有同步到这个修复。
+
+**修复**：把同样的改动搬到这条分支（只改这一行+注释，不引入 JDD 的其他功能）。
+
+**删除了用 bug 版本训出来的旧结果**：`models/checkpoints_resize_upsample/`、`models/checkpoints_resize_upsample_stdout.log`、`models/resize_upsample_best5_fp16_256x256.onnx`（随机权重的 `models/resize_upsample_precheck_randomweights_64x64.onnx` 不受影响，保留）。
+
+**用完全相同的配置重新训练**（`--batch-size 4 --learning-rate 1e-4 --num-epoch 20`，只改了噪声合成逻辑这一处），以便单独隔离这个 bug 修复的影响：
+
+- **Loss 量级大幅下降**（之前 ~8-11，现在 ~0.87-1.27）——和 JDD 那边验证这个 bug 时观察到的现象一致（监督信号从"几乎随机"变成有意义之后，loss 本身的量级会降低，因为网络终于在学一个可学的任务）。最佳是 `epoch_best_19`（loss 0.8709）——**loss 到最后一个 epoch 还在下降**，不像上次那样提前进入震荡平台，说明这次训练可能还没完全收敛，更多 epoch 大概率还能再提升一些。
+- **PSNR/SSIM**：**39.50dB / 0.9306**，相比 bug 版本的 38.31dB/0.9195 大幅改善，相比第11节无损基准的 39.99dB/0.9357，差距从 ~1.7dB/0.016 缩小到 ~0.5dB/0.005。
+- **`tile_infer.py --compare-full`**：mean abs diff 0.9e-3~3.3e-3，介于无损基准（0.7e-3~2.5e-3）和 bug 版本（1.4e-3~5.3e-3）之间，更接近无损基准。
+- **平坦区域噪声定量对比**（夜空场景裁剪区域像素标准差，越低越平滑）：
+
+  | 版本 | std (mean of B,G,R) |
+  |---|---|
+  | 无损重参数化基准（第11节） | 6.915 |
+  | bug 版本（第14节） | 7.267 |
+  | **修复后** | **6.985** |
+
+  修复后的噪声水平非常接近无损基准，明显优于 bug 版本——**这直接证实了用户反馈的"平坦区域噪声残留"问题主要就是这个 bug 导致的**，不是 resize+conv 架构本身的固有缺陷。
+- 视觉检查（同一批样本，包括夜空平坦区域）：噪声残留问题消失，和无损基准观感接近。
+- ONNX 重新导出（`models/resize_upsample_best19_fp16_256x256.onnx`），节点类型不变（`Conv`/`Relu`/`Add`/`Resize`/`Constant`/`Cast`），结构和之前确认能编译的版本一致。
+
+### 待定事项（结论见第16节）
+
+- ~~1.7dB 降到了约 0.5dB，但还没完全追平无损基准...最直接的下一步是单纯加大 `--num-epoch`~~ → 已验证，见第16节：单纯加大 epoch 数并不能继续缩小差距。
+- 真实硬件延迟数字仍然需要 ai_vp 侧用新导出的 fp16 ONNX 图实测——目前只确认了"能编译"，还没有延迟数字。
+
+## 16. "训练更久"这条杠杆已经试到头：三次独立训练结果对比（记录于 2026-11-30）
+
+在第15节修复噪声合成 bug 之后，一共跑了三次**超参数完全相同**（`--batch-size 4 --learning-rate 1e-4`，只有 `--num-epoch`、训练时长不同）、**只是随机噪声实现不同**（脚本没有固定随机种子）的独立训练：
+
+| 训练 | 实际跑的 epoch 数 | best epoch | PSNR / SSIM | 平坦区域噪声 std |
+|---|---|---|---|---|
+| 无损重参数化基准（第11节，参考值） | — | — | 39.99 / 0.9357 | 6.915 |
+| run1（完整 20 epoch） | 20 | epoch 19 | 39.50 / 0.9306 | 6.985 |
+| run2（目标100epoch，被意外中断于 epoch 85） | ~85 | epoch 72 | 39.58 / 0.9321 | 6.924 |
+| run3（完整 200 epoch） | 200 | epoch 40（之后 41-199 全部没有刷新最优值，在 0.77~0.98 震荡） | 39.55 / 0.9316 | 6.941 |
+
+### 结论：单纯加大 epoch 数，不能继续缩小和无损基准的差距
+
+三次独立训练（20/85/200 epoch，超参数完全一样）的结果都落在 **39.50~39.58dB** 这个很窄的区间里，没有随 epoch 数增加表现出系统性的改善趋势——run3 虽然跑满了 200 epoch，loss 在 epoch 40 之后就再未刷新最优值，后面 160 个 epoch 纯粹在噪声平台上震荡。这说明：
+
+**现在只解冻 4 个 `upsample.conv` 模块这个训练范围，本身存在一个结构性天花板，不是训练程度（epoch 数）的问题。** 每个 `upsample` 的输出直接喂给下一级**冻结**的 `decode_conv`（`dec4` 的话直接喂给冻结的 `out0`/`out1`）——这些冻结层是按旧 `ConvTranspose2d` 的输出统计特性训练出来的，当前的训练范围只能让新模块去逼近"冻结层能接受的最佳输入"，没法让冻结层本身去适应新算子的实际输出分布。继续加 epoch 数只是在这个天花板下面反复震荡，不会突破它。
+
+### 处理
+
+- **保留 run2 的 `epoch_best_72.ckp`**（三次里指标最好的一版：39.58dB/0.9321，std 6.924）及其导出的 `models/resize_upsample_best72_fp16_256x256.onnx`，作为当前阶段性最好结果。
+- 删除 run1（`models/checkpoints_resize_upsample/`）、run3（`models/checkpoints_resize_upsample_200ep/`）的全部 checkpoint，以及它们对应的 ONNX 导出（`resize_upsample_best19_fp16_256x256.onnx`、`resize_upsample_best40_200ep_fp16_256x256.onnx`）和训练日志；run2 目录里 `epoch_best_72.ckp` 之外的其余 per-epoch checkpoint 也一并删除。
+
+### 下一步：放宽可训练范围，而不是继续加 epoch 数
+
+连带解冻 `dec2/dec3/dec4.decode_conv` + `out0`/`out1`（直接消费各级 `upsample` 输出的冻结层），让网络自己去适应新 upsample 算子的输出分布，而不是单方面让新模块去迁就冻结层。这是一次范围更大的架构改动，预期训练结果不再和"纯换算子"那样接近，需要重新评估训练收敛性和质量。
+
+## 17. 放宽可训练范围，结果显著改善（记录于 2026-12-01）
+
+### 实现
+
+`train_resize_upsample_pytorch.py` 新增 `--unfreeze-downstream`：除了原有的 4 个 `dec{1..4}.upsample.conv`，额外解冻 `dec2.decode_conv`、`dec3.decode_conv`、`dec4.decode_conv`、`out0`、`out1`——即每一层**直接消费某个 `upsample` 输出**的冻结层（`dec1.decode_conv` 和所有 `proj_conv` 分支消费的是 `encdec`/encoder 的输出，和这次改动无关，刻意没有解冻）。考虑到 `decode_conv`/`out0`/`out1` 原本是已经收敛好的权重（不像 `upsample.conv` 只是平均值热启动），用了两组学习率：新 `upsample.conv` 沿用 `1e-4`，新解冻的下游层用更保守的 `1e-5`（`--downstream-lr`，默认是 `--learning-rate` 的 1/10），避免一个统一的学习率把下游层已有的收敛状态破坏掉。
+
+Smoke test（2 epoch）确认 trainable params 列表、LR分组、strict load、前向传播都正常。
+
+### 训练结果
+
+`--batch-size 4 --learning-rate 1e-4 --unfreeze-downstream --num-epoch 100`（真实训练用之前验证过的"完全独立于会话的后台进程"方式启动，中途等待命令又被杀过一次，但训练进程本身没受影响，正常跑完）。
+
+Loss 最佳在 `epoch_best_92`（loss 0.7559）——到训练末尾仍在刷新最优值（epoch 89、92 都是新低），且比之前任何一次窄范围训练的最低 loss（0.7738，run3 epoch 40）更低。
+
+### 质量对比
+
+| 版本 | PSNR / SSIM | 夜空平坦区域噪声 std |
+|---|---|---|
+| 无损重参数化基准（第11节） | 39.99 / 0.9357 | 6.915 |
+| 窄范围最优（第16节，run2 epoch_best_72） | 39.58 / 0.9321 | 6.924 |
+| **放宽范围后（epoch_best_92）** | **39.73 / 0.9340** | **6.861** |
+
+差距从 ~0.41dB/0.0036 缩小到 **~0.26dB/0.0017**——目前为止最接近无损基准的一版。噪声 std（6.861）略低于无损基准（6.915），不是坏信号本身，但也去视觉检查了有没有过度平滑丢细节。
+
+**视觉检查**（夜空平坦区域 + 停车场车牌/格栅细节纹理两类样本）：夜空区域干净无噪声残留；停车场样本车牌文字、车头格栅细节依然清晰锐利，没有看到过度平滑的迹象——目前判断噪声 std 略低于基准是去噪效果好，不是丢细节。
+
+`tile_infer.py --compare-full`：mean abs diff 0.8e-3~2.9e-3，和历史几个版本同量级，没有异常。ONNX 重新导出（`models/resize_upsample_unfrozen_best92_fp16_256x256.onnx`），节点结构不变。
+
+### 结论
+
+第16节的诊断得到验证：放宽冻结范围、让下游层自己适应新算子的输出分布，确实比单纯"训练更久但范围不变"更有效，大部分剩余差距被这一次改动closed。
+
+### 待定事项（结论见第18/19节）
+
+- ~~当前最好结果 `epoch_best_92` 的质量是否已经可以接受，还是要继续训练更久~~ → 发现了一个新问题（暗部色偏，见第18节）并继续训练验证过（第19节）。
+- 真实硬件延迟数字仍然需要 ai_vp 侧实测——放宽冻结范围不影响导出图的算子结构（只是权重不同），所以之前确认过的编译结果应该仍然有效。
+
+## 18. 发现暗部色偏问题，定位到根因（记录于 2026-12-01）
+
+用户肉眼对比 `epoch_best_92` 和第11节无损重参数化基准（同样经过 ISP：CCM、demosaic、Gamma）后发现：暗部区域这次训练结果的 B 通道偏大，色彩偏蓝紫（而无损基准本身可能偏绿）。
+
+### 根因定位
+
+用这次测试用的 `dataset/test` 样本（`260409_real_NT_HDR_off_dyn_0005_256x_4`）在 raw 域（WB之前）直接对比暗部区域 R/Gr/Gb/B 四通道均值：
+
+| 通道 | 相对无损基准的偏移 |
+|---|---|
+| R | -0.28% |
+| Gr | -0.08% |
+| Gb | -0.28% |
+| **B** | **+0.47%**（唯一上升、幅度最大的通道） |
+
+这张图自己的真实 WB gain 是 `[R=1.54, G=1.0, B=2.80]`（从 `dataset/test/meta_info.json` 该样本的 `meta.wb_gain` 字段读出，**每张图各不相同**，不是固定常数；这批图的已知范围是 R≈1.54-2.18、B≈1.99-2.80，这张图刚好卡在两端）——**B通道的WB增益接近R的2倍**，所以 raw 域里这个很小、几乎看不见的 +0.47% 偏差，经过 WB 放大后变成了肉眼可见的蓝紫色偏。
+
+**根因**：`get_loss_l1` 是对 R/Gr/Gb/B 四个通道展平后算整体 L1，loss 完全看不见色彩平衡；B 通道本身暗部均值远小于 R/G（这张图 B≈0.139 vs R≈0.355、G≈0.476），对总 loss 的贡献天然小，优化器没有动力把它控制得和 R/G 一样紧。放宽冻结范围、解冻 `out0`/`out1`/`decode_conv` 之后，这些层有了更大自由度去降低整体 loss，代价就是这种隐蔽的通道偏差。
+
+**训练数据没有真实 WB gain 元数据**（`dataset/SID_Sony_raw` 是转换自 Sony `.ARW`，不是部署目标传感器 Reno10x 的真实拍摄数据），所以任何要用 WB gain 加权 loss 的方案，都没法用"每张训练图的真实WB gain"去加权，只能采样一个覆盖已知范围的随机值（类似 JDD Phase3 Option5 的 `wb_gain_range` 思路）。
+
+### 候选训练方案（讨论阶段，均未实施）
+
+1. 加一个显式的逐通道均值偏差惩罚项（不需要真实WB gain数值，直接盯住"每个通道均值不该偏"）——推荐优先尝试。
+2. 把 `out1` 重新冻结，只解冻 `decode_conv`+`out0`——更保守，缩小风险面但不解决根因。
+3. 在 WB 域（或按WB gain加权）算 loss——更彻底，但需要给训练数据补充随机采样的 WB gain 增强。
+
+## 19. 继续训练验证"训练更久能否缓解色偏"——结论：已经碰到瓶颈（记录于 2026-12-02）
+
+### 实现
+
+`train_resize_upsample_pytorch.py` 新增：
+- `--resume-ckp`：直接 strict load 一个已经是当前（ResizeUpsample）架构的 checkpoint 继续训练，不再走 `--init-ckp` 的平均值热启动转换；配合 `--start-epoch`/`--resume-best-loss`/`--resume-best-epoch` 让 epoch 编号和 best-checkpoint 追踪在续训时保持连续。
+- 每个 epoch 结束后，在**一张固定的真实测试图**（`dataset/test` 的 `260409_real_NT_HDR_off_dyn_0005_256x_4`）上跑一次推理，计算暗部区域 R/Gr/Gb/B 四通道均值，写入 `epoch_history.csv`（`epoch,mean_loss,bias_R,bias_Gr,bias_Gb,bias_B`）——成本很低（单张图推理约1~2秒），可以每个epoch都记；完整的39张图 PSNR/SSIM benchmark 太慢（每次5~12分钟），按用户选择，只在训练结束后跑一次，不逐epoch记录。
+
+### 结果：先用历史 checkpoint 验证了"训练更久"的初步趋势，再用续训验证到头
+
+**第一阶段（epoch 0→99，用之前保留的逐epoch checkpoint事后补算）**：B通道偏差从 epoch_0 的 +1.33%、epoch_10 的 +2.60%（先变差），之后近似单调下降到 epoch_99 的 +0.30%——这是"训练更久确实在缓解偏色"的清晰证据，促成了继续训练的决定。
+
+**第二阶段（epoch 100→299，从 epoch_99 续训，新增`epoch_history.csv`逐epoch记录）**：B通道偏差**不再系统性下降，而是在 +0.3%~+0.6% 之间噪声震荡**，200个epoch里没有再出现持续收敛的趋势。而且**loss最优的checkpoint和偏差最小的checkpoint不是同一个**——`epoch_best_235`（loss 0.7424，目前最低）偏差是 +0.69%，比 epoch_99（+0.30%）、epoch_135（+0.33%，这一段里偏差最小的点）都差。
+
+### 质量对比
+
+| 版本 | PSNR/SSIM | 夜空平坦区域噪声std | B通道偏差（相对无损基准） |
+|---|---|---|---|
+| 无损重参数化基准 | 39.99 / 0.9357 | 6.915 | — |
+| epoch_best_92（第17节） | 39.73 / 0.9340 | 6.861 | +0.63% |
+| **epoch_best_235（本次新best）** | **39.78 / 0.9347** | **6.852** | +0.69% |
+
+### 结论
+
+**"训练更久"对色偏这个具体问题已经碰到瓶颈**——和第16节窄范围训练"训练更久不能突破结构性天花板"是同一类教训，只是这次换了色偏这个更细的指标又验证了一遍：loss函数本身看不见色彩平衡，继续训练只是在盲目撞运气，epoch100-299这200个epoch里偏差一直在噪声里打转，没有再收敛。整体质量指标（PSNR/SSIM/噪声std）比epoch92还有小幅改善，所以这200个epoch不是白训的，只是没能解决色偏这个具体症状。
+
+**下一步**（已和用户讨论，暂未实施）：要继续缩小色偏，需要回到 loss 函数层面——加一个显式的逐通道均值偏差惩罚项（第18节候选方案1），而不是继续加 epoch 数。
+
+## 20. fp16 导出中 Resize 前后的 Cast 开销——定位到原因并在 export_onnx.py 里修复（记录于 2026-12-02）
+
+### 问题
+
+ai_vp 侧初步验证反馈：当前 ResizeUpsample 架构导出的 fp16 ONNX 图里，Resize（`DecoderStage.upsample`）节点前后各插了 Cast，推理效率很低。用户问：这是不是架构本身的问题，fp16 导出时 Resize 能不能直接在 fp16 数据上做。
+
+### 根因定位（直接检查了导出的 ONNX 图，不是猜测）
+
+`export_onnx.py` 的 `--dtype fp16` 走的是 `onnxconverter_common.float16.convert_float_to_float16(..., keep_io_types=False)`，**没有传 `op_block_list`**，于是用的是该库的 `DEFAULT_OP_BLOCK_LIST`——这个默认列表里**硬编码包含 `Resize` 和 `Upsample`**（连同 `TopK`/`NonMaxSuppression`/`RoiAlign`/`CumSum` 等一批算子），是该库内置的保守默认（针对历史上部分推理后端 fp16 Resize 算子支持不全的情况），和本网络的 nearest-neighbor resize 本身是否需要 fp32 精度没有任何关系。
+
+实际检查导出的 `resize_upsample_unfrozen_best235_fp16_256x256.onnx`：4 个 `DecoderStage` 各自的 `Resize` 节点，每个前面插了 2 个 Cast（data 输入 fp16→fp32、scales 输入）、后面插 1 个 Cast（输出 fp32→fp16）；全图总共恰好 12 个 Cast 节点，**全部**是这 4 个 Resize 带来的（没有其他来源）。这就是 ai_vp 测到的效率问题的直接来源——是导出脚本的一个可调整默认行为，不是架构设计本身必须付出的代价。
+
+### 修复方案：导出脚本改动，不改架构
+
+把 `Resize`/`Upsample` 从传给 `convert_float_to_float16` 的 `op_block_list` 里去掉，让 Resize 节点本身（连同它的 data 输入/输出张量）也按正常规则转成 fp16，不再被单独 Cast 包裹。
+
+一个额外的坑：ONNX 规范要求 Resize 的 `scales` 输入必须是 `tensor(float)`，和 X/Y 的 dtype 无关（哪怕 X/Y 是 fp16）。直接整体放开 block list 后，`onnxconverter_common` 仍然会把这个 scales 常量的值错误地转成 fp16（哪怕用 `node_block_list` 把这个 Constant 节点本身排除在转换之外，它还是会在该 Constant 的输出和下游 Resize 之间硬插一个 fp32→fp16 的 Cast，方向正好反了）。解决办法是转换完之后手动改图：把每个 Resize 的第 3 个输入直接接回原始的 fp32 Constant，删掉中间那个多余的 Cast。已经在 `export_onnx.py` 里实现（见 `--dtype fp16` 分支新增的代码和注释）。
+
+### 验证
+
+- 转换后的图：`Cast` 节点数从 12 降到 **0**（`Resize`/其余节点数不变），`onnxruntime` CPUExecutionProvider 能正常加载并运行（确认 ORT CPU 本身是支持 fp16 Resize 算子的，不是只有 `light`/ai_vp 才支持）。
+- 数值精度：用同一个随机输入对比"旧版（Cast包裹）fp16 导出" vs "新版（Resize原生fp16）fp16 导出"，两者输出**逐元素完全一致（max diff = 0.0）**——这只是去掉了图里多余的类型转换节点，不改变计算本身，所以精度和原来的 fp16 导出完全等价（vs PyTorch fp32 的 max diff 仍是同一量级，~1e-3~3e-3，和之前一致）。
+- `export_onnx.py` 自带的导出后 round-trip 检查（导出图 vs PyTorch fp32 直接对比）照常跑通，无需改动验证逻辑。
+- 已经用这个新逻辑重新导出了 `models/resize_upsample_best72_fp16_256x256.onnx` 和 `models/resize_upsample_unfrozen_best235_fp16_256x256.onnx`（`epoch_best_92.ckp` 这个旧checkpoint文件在续训时已被覆盖删除，对应的 `best92` onnx 暂时没法用新逻辑重新导出，保留的是修复前的旧文件）。
+
+### 结论
+
+**这是导出脚本层面的修复，不需要改动 `models/net_torch.py` 的网络结构**——`ResizeUpsample` 本身不用变，Cast 开销完全来自 `onnxconverter_common` 一个和这个网络无关的保守默认值。之前怀疑的"要不要把 Resize 换成别的算子来避免 Cast"的方向是不需要的；真正要做的只是把 fp16 转换脚本的 op_block_list 调整一下。唯一需要留意的是：这个修复让 Resize 节点本身在图里声明为 fp16 kernel——还需要在 `light`/ai_vp 上实际跑一下确认它的 fp16 Resize kernel 本身也支持（已经确认 onnxruntime CPU 支持，但 ai_vp 是不同的推理后端，这点需要单独验证，不能想当然认为两边行为一致）。
+
+## 21. ai_vp 实测 cycle 数据：确认 Resize 架构在耗时上安全，且第20节的 Cast 修复不是锦上添花而是避开了一个实测 19.8x 的大坑（记录于 2026-12-02，数据来自 `light` 仓库 `docs/light_and_ai_vp.md`）
+
+### 关键发现：第20节里"去掉 Resize 前后 Cast"的修复，被 ai_vp 实测直接验证为必要，不是可做可不做的优化
+
+`light_and_ai_vp.md` 记录：中间有一版导出（`resize_best19`，第20节修复**之前**的旧导出方式，Resize 前后各插了 Cast）在 ai_vp 上实测 `clean-timing` 曾经一度跑到 **约 4.84 亿 cycle**。把这个数字和下面"最终 cycle 数据"一节的 24,405,050 cycles 对比：**4.84亿 vs 2440万，约 19.8 倍**——也就是说，第20节那次"把 Resize 从 onnxconverter_common 的 fp16 block list 里放出来、去掉冗余 Cast"的修复，在真实硬件仿真上不是"少了几个无关紧要的类型转换节点"这种锦上添花的收尾工作，而是避开了一个会让整个网络慢 20 倍的真实大坑。**这条经验值得作为约定记下来：任何改动 `export_onnx.py` 的 fp16 导出逻辑，都要确认大张量（激活值，不是小的 scales/bias 常量）两侧没有被意外重新包上 Cast。**
+
+### 最终 cycle 数据（256×256、单 PE、`clean-timing`，最终权重 `resize_best235` 即本仓库的 `epoch_best_235.ckp`）
+
+| 架构 | cycles | 相对原始 ConvTranspose |
+|---|---|---|
+| 原始 ConvTranspose（基线） | 24,807,315 | — |
+| `Resize`+1×1 卷积（`resize_best235`，已应用第20节的 Cast 修复） | 24,405,050 | 快约 1.6% |
+
+Spike 正确性：`cosine=0.999998033`，top1/top5 全部对齐，无 NaN。
+
+### 结论
+
+`ConvTranspose → Resize+1×1 卷积` 这个架构改动在耗时上**安全、略有正向收益**（~1.6%），且符合第17节之前 profiling 预判的理论上限量级——4 个 `ConvTranspose` 原本只占总耗时的 4.7%，就算把它 99.6% 的 wait 全部消除，理论收益上限也就在这个量级，实测结果和预判吻合。画质已确认接近无损（第11、17节），**可以定案采用**，不需要再在这个方向上投入更多时间。
+
+后续（`light_and_ai_vp.md` 自己列出的优先级，供参考）：下一步 timing 优化的最高优先级是砍 depthwise 卷积的工作量（encoder 5×5→3×3、减通道数/block 数、提早下采样），不是继续抠 Resize/ConvTranspose 这个已经接近到顶的方向；int8 量化路径因为 `light` 侧对 int8 的支持目前还不成熟，暂时搁置，等编译器/硬件那边迭代到位后再验证。

@@ -30,6 +30,11 @@ def parse_args():
              "normal export. fp16 exports fp32 first, then casts the *exported graph* (weights + "
              "tensor dtypes) to float16 as a separate graph-rewrite step -- CPU PyTorch has no fast "
              "fp16 Conv2d kernel, so the model is never actually run in fp16 during export/tracing. "
+             "Resize/Upsample nodes (the decoder's upsample op) are explicitly kept out of "
+             "onnxconverter_common's float16 block list and run natively in fp16 -- its default "
+             "would otherwise wrap every Resize in 3 Cast nodes (fp16 in/out), measured as a real "
+             "bottleneck on the ai_vp target; the 'scales' input is patched back to its original "
+             "float32 constant since ONNX requires that regardless of Resize's own X/Y dtype. "
              "int8 is a reserved placeholder, see below.",
     )
     parser.add_argument(
@@ -157,7 +162,45 @@ def main():
     if opt.dtype == 'fp16':
         import onnx
         from onnxconverter_common import float16 as onnx_float16
-        model_fp16 = onnx_float16.convert_float_to_float16(onnx.load(str(export_path)), keep_io_types=False)
+        model_fp32 = onnx.load(str(export_path))
+        # onnxconverter_common's DEFAULT_OP_BLOCK_LIST keeps Resize/Upsample themselves in
+        # float32 unconditionally (a blanket default -- some runtimes historically lacked fp16
+        # Resize kernels -- not something specific to this graph's nearest-neighbor resize),
+        # which wraps every DecoderStage.upsample's Resize in 3 Cast nodes (fp16->fp32 in,
+        # fp32->fp16 out) measured as a real bottleneck on the ai_vp target. Resize's own X/Y
+        # tensors support float16 per the ONNX spec, so drop Resize/Upsample from the block
+        # list to let them convert like any other op.
+        block_list = set(onnx_float16.DEFAULT_OP_BLOCK_LIST) - {'Resize', 'Upsample'}
+        # Resize's 'scales' input must stay tensor(float) regardless of X/Y's dtype (a separate
+        # ONNX type constraint) -- keep each Resize's scales-producing Constant out of the
+        # conversion so its own value stays float32.
+        name_to_node = {out: n for n in model_fp32.graph.node for out in n.output}
+        scales_producer_names = []
+        for n in model_fp32.graph.node:
+            if n.op_type == 'Resize' and len(n.input) > 2 and n.input[2]:
+                producer = name_to_node.get(n.input[2])
+                if producer is not None:
+                    scales_producer_names.append(producer.name)
+        model_fp16 = onnx_float16.convert_float_to_float16(
+            model_fp32, keep_io_types=False,
+            op_block_list=list(block_list), node_block_list=scales_producer_names,
+        )
+        # The node_block_list above only keeps the scales Constant's own value in float32 --
+        # convert_float_to_float16 still force-casts that value to float16 before feeding it to
+        # the (now-unblocked) Resize node, which is exactly backwards. Patch the graph by hand:
+        # point each Resize's scales input straight at the original float32 Constant and drop
+        # the now-redundant Cast.
+        name_to_node = {out: n for n in model_fp16.graph.node for out in n.output}
+        redundant_cast_names = set()
+        for n in model_fp16.graph.node:
+            if n.op_type == 'Resize' and len(n.input) > 2 and n.input[2]:
+                cast_node = name_to_node.get(n.input[2])
+                if cast_node is not None and cast_node.op_type == 'Cast':
+                    n.input[2] = cast_node.input[0]
+                    redundant_cast_names.add(cast_node.name)
+        remaining_nodes = [n for n in model_fp16.graph.node if n.name not in redundant_cast_names]
+        del model_fp16.graph.node[:]
+        model_fp16.graph.node.extend(remaining_nodes)
         onnx.save(model_fp16, str(output_path))
         export_path.unlink()
 
