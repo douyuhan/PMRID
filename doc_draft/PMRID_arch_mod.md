@@ -537,3 +537,35 @@ Spike 正确性：`cosine=0.999998033`，top1/top5 全部对齐，无 NaN。
 `ConvTranspose → Resize+1×1 卷积` 这个架构改动在耗时上**安全、略有正向收益**（~1.6%），且符合第17节之前 profiling 预判的理论上限量级——4 个 `ConvTranspose` 原本只占总耗时的 4.7%，就算把它 99.6% 的 wait 全部消除，理论收益上限也就在这个量级，实测结果和预判吻合。画质已确认接近无损（第11、17节），**可以定案采用**，不需要再在这个方向上投入更多时间。
 
 后续（`light_and_ai_vp.md` 自己列出的优先级，供参考）：下一步 timing 优化的最高优先级是砍 depthwise 卷积的工作量（encoder 5×5→3×3、减通道数/block 数、提早下采样），不是继续抠 Resize/ConvTranspose 这个已经接近到顶的方向；int8 量化路径因为 `light` 侧对 int8 的支持目前还不成熟，暂时搁置，等编译器/硬件那边迭代到位后再验证。
+
+## 22. encoder depthwise 5×5→3×3：真实训练结果——无需补偿即可接受（记录于 2026-12-03）
+
+### 背景：light 侧已验证的编译安全性 + cycle 收益（`light` 仓库 `docs/light_and_ai_vp.md`"depthwise tap 数裁剪"一节，2026-12-02）
+
+在网络侧投入真实训练之前，`light` 侧已经用 `resize_best235` 的 ONNX 做过一次**纯图手术的 dummy-weight 探测**（`scripts/pmrid_dw3x3_probe_surgery.py`，把 encoder 24 处 depthwise 5×5 原地 center-crop 成 3×3，权重不重训，只用于编译+耗时验证）：编译干净通过、kernel 选型不退化（仍走 `lk_fused_dwconv_clip_fp16_cblk_rvm_dig2` 这条健康路径），256×256 单 PE `clean-timing` 实测 cycles 从 `resize_best235` 的 24,405,050 降到 20,983,504，**快 14.0%**——是这个系列里目前验证过的所有架构改动中单项收益最大的一次（比第21节 Resize 那次的 ~1.6% 高一个量级），且和理论预期（tap 数降到 3×3/5×5=36%，但还有一部分"每 tile 固定开销"砍不掉）吻合。这次探测完全没有涉及画质，只回答"编译安不安全、耗时能省多少"；画质需要网络侧真实训练后才能验证——这正是本节要记录的内容。
+
+### 网络侧实现（models/net_torch.py）
+
+- `EncoderBlock`/`EncoderStage` 新增 `kernel_size` 参数，`Network` 新增 `encoder_kernel_size: int = 5`（默认值不变，向后兼容所有现有脚本/checkpoint）。
+- `crop_encoder_depthwise_weights(state_dict, kernel_size)`：对 encoder 全部 24 处 depthwise 权重做中心裁剪热启动（和 light 侧 dummy 探测同一手法）；`infer_encoder_kernel_size(state_dict)` 从 checkpoint 自身权重形状反推 kernel size——`run_benchmark_pytorch.py`/`export_onnx.py` 都已改成用这个自动探测构建 `Network`，不再硬编码 `Network()`。
+- `net_mge.py` 未同步（沿用第11节确立的先例：MegEngine 侧已停止同步架构改动）。
+
+### 训练（`train_dw3x3_pytorch.py`，独立脚本，不改动 `train_pytorch.py`——同 `train_resize_upsample_pytorch.py` 的既有惯例）
+
+- **无补偿**：只改 kernel_size，不加深网络、不加 block 数、不加通道数。
+- **热启动自 `epoch_best_235.ckp`**（当前生产 checkpoint，ResizeUpsample decoder + 5×5 encoder，见第19节），encoder depthwise 权重中心裁剪到 3×3，**全网络一起训练**（不同于 ResizeUpsample 那次只冻结训练新算子——这次改动的是之前一直冻结的 encoder 本身，必须参与训练）。
+- 200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`（231张）。每 epoch 存 checkpoint + 自动更新 best（loss 最低且自动删除旧 best）+ 记录 `epoch_history.csv`（`mean_loss` + R/Gr/Gb/B 色偏），和 `checkpoints_resize_upsample_unfrozen` 同一惯例。
+
+### 结果
+
+**loss/色偏趋势**：loss 在 epoch ~28 就进入平台期（此后在 ~0.72~0.82 区间震荡），best epoch 是 182（loss 0.696），不是最后一个 epoch（199，loss 0.735）——和第16/19节"训练更久不会继续突破、best epoch 和 last epoch 经常不是同一个"的规律一致。`bias_B` 全程稳定在 0.1390~0.1394，没有看到新的色偏问题。
+
+**PSNR/SSIM**（`dataset/benchmark/benchmark.json`，`epoch_best_182` 导出的 fp16 onnx，`tile_infer.py` 切块推理——`tile_infer.py` 这次顺带补上了和 `run_benchmark_pytorch.py` 同一套逐 ROI 算法的 PSNR/SSIM 计算，之前只有可视化/`--compare-full` diff）：**39.50dB / 0.9326**，对比 `epoch_best_235` 的历史基线 **39.78dB / 0.9347**（第19节）。**这个对比不是同一条 pipeline**：历史基线是用 `run_benchmark_pytorch.py` 直接跑 fp32 `.ckp`、不切块算出来的；这次是 fp16 onnx + 切块推理——~0.28dB/0.0021 的差值里混了"架构改动本身"和"fp16 转换+切块推理方式差异"两部分，没有再补一次同口径（`epoch_best_235` 走同样的 fp16 onnx+`tile_infer.py` 流程）对比，所以这个数字只做参考，不是干净的架构对比。
+
+**主观视觉检查（这次真正起决定作用的判断依据）**：在 `dataset/test`（8张真实图）上用 `tile_infer.py --save-dir` 导出可视化后，用户目测对比确认：**主观效果和最原始（本系列所有架构改动之前）的效果相当**——不只是接近 `epoch_best_235`，是接近最原始版本。可视化图片未保留在仓库中。
+
+### 结论：无需补偿，建议采用
+
+综合 light 侧 14.0% 的 cycle 收益（dummy 探测，已确认编译安全）和网络侧真实训练后主观画质可接受（接近最原始版本）两方面，**encoder depthwise 5×5→3×3 这个改动不需要额外补偿（不用加深网络/加 block 数/加通道数）就可以采用**——是这个系列里目前综合收益最大、代价最小的一次架构改动。
+
+产出文件：`train_dw3x3_pytorch.py`（训练脚本）、`run_dw3x3_training.ps1`（后台启动器）、`models/checkpoints_resize_dw3x3/epoch_best_182.ckp`、`models/resize_dw3x3_best182_fp16_256x256.onnx`（fp16 导出）。

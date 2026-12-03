@@ -6,7 +6,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from models.net_torch import Network
+from models.net_torch import Network, infer_encoder_kernel_size
 
 # same defaults as run_benchmark_pytorch.py/tile_infer.py's KSigma(...) instantiation
 # (Reno 10x noise calibration); overridable via --k-coeff/--b-coeff/--anchor/--v for a
@@ -56,8 +56,10 @@ def parse_args():
 
 
 def load_net(model_path: Path) -> Network:
-    net = Network()
     state_dict = torch.load(str(model_path), map_location='cpu')
+    # auto-detect encoder_kernel_size from the checkpoint itself -- see
+    # run_benchmark_pytorch.py::Denoiser for the same fix and why it's needed.
+    net = Network(encoder_kernel_size=infer_encoder_kernel_size(state_dict))
     net.load_state_dict(state_dict)
     return net.eval()
 

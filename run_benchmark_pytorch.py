@@ -9,7 +9,7 @@ import numpy as np
 import skimage.metrics
 from tqdm import tqdm
 
-from models.net_torch import Network
+from models.net_torch import Network, infer_encoder_kernel_size
 from utils import RawUtils, round_half_up
 from dataset.benchmark import BenchmarkLoader, RawMeta
 
@@ -42,8 +42,11 @@ class KSigma:
 class Denoiser:
 
     def __init__(self, model_path: Path, ksigma: KSigma, inp_scale=256.0, device='cpu'):
-        net = Network()
         state_dict = torch.load(str(model_path), map_location=device)
+        # auto-detect encoder_kernel_size from the checkpoint itself (default architecture is
+        # 5, but e.g. the encoder depthwise 5x5->3x3 probe checkpoints are 3) rather than
+        # hardcoding Network() -- see models/net_torch.py::infer_encoder_kernel_size.
+        net = Network(encoder_kernel_size=infer_encoder_kernel_size(state_dict))
         net.load_state_dict(state_dict)
         net.eval()
 

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+import skimage.metrics
 from tqdm import tqdm
 
 from utils import RawUtils
@@ -259,6 +260,8 @@ def main():
     args.save_dir.mkdir(parents=True, exist_ok=True)
     bm_loader = BenchmarkLoader(args.benchmark.resolve())
 
+    PSNRs, SSIMs = [], []
+
     bar = tqdm(bm_loader)
     for input_bayer, gt_bayer, meta in bar:
         bar.set_description(meta.name)
@@ -286,6 +289,18 @@ def main():
 
         pred_bayer_orig_pattern = RawUtils.to_canonical_rggb(pred_bayer, pattern=pattern)
         save_bayer_raw(args.save_dir / f'{meta.name}_pred.raw', pred_bayer_orig_pattern, meta.raw_bitWidth)
+
+        # same per-ROI PSNR/SSIM convention as run_benchmark_pytorch.py::run_benchmark, so
+        # numbers from the two scripts are directly comparable (e.g. an ONNX fp16 export vs
+        # the PyTorch checkpoint it came from)
+        for x0, y0, x1, y1 in meta.ROIs:
+            pred_patch = pred_rgb[y0:y1, x0:x1]
+            gt_patch = gt_rgb[y0:y1, x0:x1]
+            PSNRs.append(float(skimage.metrics.peak_signal_noise_ratio(gt_patch, pred_patch, data_range=1.0)))
+            SSIMs.append(float(skimage.metrics.structural_similarity(gt_patch, pred_patch, channel_axis=-1, data_range=1.0)))
+
+    print("mean PSNR:", np.mean(PSNRs))
+    print("mean SSIM:", np.mean(SSIMs))
 
 
 if __name__ == '__main__':

@@ -35,11 +35,12 @@ def Conv2D(
 
 class EncoderBlock(nn.Module):
 
-    def __init__(self, in_channels: int, mid_channels: int, out_channels: int, stride: int = 1):
+    def __init__(self, in_channels: int, mid_channels: int, out_channels: int, stride: int = 1, kernel_size: int = 5):
         super().__init__()
 
-        self.conv1 = Conv2D(in_channels, mid_channels, kernel_size=5, stride=stride, padding=2, is_seperable=True, has_relu=True)
-        self.conv2 = Conv2D(mid_channels, out_channels, kernel_size=5, stride=1, padding=2, is_seperable=True, has_relu=False)
+        padding = kernel_size // 2
+        self.conv1 = Conv2D(in_channels, mid_channels, kernel_size=kernel_size, stride=stride, padding=padding, is_seperable=True, has_relu=True)
+        self.conv2 = Conv2D(mid_channels, out_channels, kernel_size=kernel_size, stride=1, padding=padding, is_seperable=True, has_relu=False)
 
         self.proj = (
             nn.Identity()
@@ -58,7 +59,7 @@ class EncoderBlock(nn.Module):
         return self.relu(x)
 
 
-def EncoderStage(in_channels: int, out_channels: int, num_blocks: int):
+def EncoderStage(in_channels: int, out_channels: int, num_blocks: int, kernel_size: int = 5):
 
     blocks = [
         EncoderBlock(
@@ -66,6 +67,7 @@ def EncoderStage(in_channels: int, out_channels: int, num_blocks: int):
             mid_channels=out_channels//4,
             out_channels=out_channels,
             stride=2,
+            kernel_size=kernel_size,
         )
     ]
     for _ in range(num_blocks-1):
@@ -75,6 +77,7 @@ def EncoderStage(in_channels: int, out_channels: int, num_blocks: int):
                 mid_channels=out_channels//4,
                 out_channels=out_channels,
                 stride=1,
+                kernel_size=kernel_size,
             )
         )
 
@@ -170,14 +173,14 @@ class DecoderStage(nn.Module):
 
 class Network(nn.Module):
 
-    def __init__(self):
+    def __init__(self, encoder_kernel_size: int = 5):
         super().__init__()
 
         self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
-        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=2)
-        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=2)
-        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=4)
-        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=4)
+        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=2, kernel_size=encoder_kernel_size)
+        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=2, kernel_size=encoder_kernel_size)
+        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=4, kernel_size=encoder_kernel_size)
+        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=4, kernel_size=encoder_kernel_size)
 
         self.encdec = Conv2D(in_channels=512, out_channels=64, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
         self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64)
@@ -208,6 +211,47 @@ class Network(nn.Module):
 
         pred = inp + x
         return pred
+
+
+_ENCODER_DEPTHWISE_KEY_PREFIXES = ('enc1.', 'enc2.', 'enc3.', 'enc4.')
+
+
+def infer_encoder_kernel_size(state_dict: dict) -> int:
+    """Read back the encoder_kernel_size a checkpoint was trained with, from the spatial
+    shape of any one of its encoder depthwise conv weights (they're all the same size --
+    see Network.__init__/EncoderStage/EncoderBlock). Lets scripts that load a checkpoint
+    (run_benchmark_pytorch.py, export_onnx.py, tile_infer.py, ...) construct a matching
+    Network(encoder_kernel_size=...) instead of hardcoding 5.
+    """
+    for key, value in state_dict.items():
+        if key.startswith(_ENCODER_DEPTHWISE_KEY_PREFIXES) and '.depthwise.weight' in key:
+            assert value.dim() == 4 and value.shape[2] == value.shape[3], \
+                f'expected a square depthwise conv weight, got {key}: {tuple(value.shape)}'
+            return value.shape[2]
+    raise ValueError('no encoder depthwise conv weight found in this state_dict')
+
+
+def crop_encoder_depthwise_weights(state_dict: dict, kernel_size: int) -> dict:
+    """Warm-start conversion: center-crop every encoder depthwise conv weight in
+    `state_dict` down to `kernel_size` (e.g. 5x5 -> 3x3), leaving every other tensor
+    untouched. This is the same center-crop technique `light`'s dummy-weight cycle-count
+    probe (`scripts/pmrid_dw3x3_probe_surgery.py`) used to confirm the compile/timing
+    behavior of this change ahead of real training -- it throws away each learned
+    kernel's outer ring, so it's an approximate warm start for fine-tuning, not an exact
+    reparameterization (unlike e.g. ResizeUpsample.from_conv_transpose_avg_tensors above,
+    which is algebraically exact for its own conversion).
+    """
+    converted = {}
+    for key, value in state_dict.items():
+        if (
+            key.startswith(_ENCODER_DEPTHWISE_KEY_PREFIXES) and '.depthwise.weight' in key
+            and value.dim() == 4 and value.shape[2] > kernel_size
+        ):
+            old_k = value.shape[2]
+            lo = (old_k - kernel_size) // 2
+            value = value[:, :, lo:lo + kernel_size, lo:lo + kernel_size].contiguous()
+        converted[key] = value
+    return converted
 
 
 if __name__ == "__main__":
