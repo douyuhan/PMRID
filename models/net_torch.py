@@ -173,14 +173,14 @@ class DecoderStage(nn.Module):
 
 class Network(nn.Module):
 
-    def __init__(self, encoder_kernel_size: int = 5):
+    def __init__(self, encoder_kernel_size: int = 5, encoder_num_blocks=(2, 2, 4, 4)):
         super().__init__()
 
         self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
-        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=2, kernel_size=encoder_kernel_size)
-        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=2, kernel_size=encoder_kernel_size)
-        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=4, kernel_size=encoder_kernel_size)
-        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=4, kernel_size=encoder_kernel_size)
+        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=encoder_num_blocks[0], kernel_size=encoder_kernel_size)
+        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=encoder_num_blocks[1], kernel_size=encoder_kernel_size)
+        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=encoder_num_blocks[2], kernel_size=encoder_kernel_size)
+        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=encoder_num_blocks[3], kernel_size=encoder_kernel_size)
 
         self.encdec = Conv2D(in_channels=512, out_channels=64, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
         self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64)
@@ -251,6 +251,43 @@ def crop_encoder_depthwise_weights(state_dict: dict, kernel_size: int) -> dict:
             lo = (old_k - kernel_size) // 2
             value = value[:, :, lo:lo + kernel_size, lo:lo + kernel_size].contiguous()
         converted[key] = value
+    return converted
+
+
+def infer_encoder_num_blocks(state_dict: dict) -> tuple:
+    """Read back each encoder stage's block count (enc1..enc4) from the highest block
+    index present in the checkpoint's own keys, the same auto-detect role
+    infer_encoder_kernel_size plays for kernel_size -- lets scripts that load a
+    checkpoint construct a matching Network(encoder_num_blocks=...) instead of
+    hardcoding (2, 2, 4, 4).
+    """
+    counts = []
+    for prefix in _ENCODER_DEPTHWISE_KEY_PREFIXES:
+        indices = {int(key[len(prefix):].split('.', 1)[0]) for key in state_dict if key.startswith(prefix)}
+        assert indices, f'no keys found for stage {prefix!r} in this state_dict'
+        counts.append(max(indices) + 1)
+    return tuple(counts)
+
+
+def drop_encoder_blocks(state_dict: dict, encoder_num_blocks) -> dict:
+    """Warm-start conversion: keep only the first `encoder_num_blocks[i]` blocks of each
+    encoder stage enc{i+1} in `state_dict`, dropping the trailing ones -- matching
+    `light`'s structural-bypass probe (`scripts/pmrid_block_drop_probe_surgery.py`),
+    which drops the LAST blocks of a stage and reconnects the residual chain to whatever
+    block is now last. Unlike crop_encoder_depthwise_weights, no tensor VALUES are
+    touched -- EncoderStage indexes its blocks 0..num_blocks-1, so the surviving blocks'
+    weights are loaded completely unchanged; this is a pure key filter.
+    """
+    converted = {}
+    for key, value in state_dict.items():
+        dropped = False
+        for stage_idx, prefix in enumerate(_ENCODER_DEPTHWISE_KEY_PREFIXES):
+            if key.startswith(prefix):
+                block_idx = int(key[len(prefix):].split('.', 1)[0])
+                dropped = block_idx >= encoder_num_blocks[stage_idx]
+                break
+        if not dropped:
+            converted[key] = value
     return converted
 
 

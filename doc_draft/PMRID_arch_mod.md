@@ -569,3 +569,94 @@ Spike 正确性：`cosine=0.999998033`，top1/top5 全部对齐，无 NaN。
 综合 light 侧 14.0% 的 cycle 收益（dummy 探测，已确认编译安全）和网络侧真实训练后主观画质可接受（接近最原始版本）两方面，**encoder depthwise 5×5→3×3 这个改动不需要额外补偿（不用加深网络/加 block 数/加通道数）就可以采用**——是这个系列里目前综合收益最大、代价最小的一次架构改动。
 
 产出文件：`train_dw3x3_pytorch.py`（训练脚本）、`run_dw3x3_training.ps1`（后台启动器）、`models/checkpoints_resize_dw3x3/epoch_best_182.ckp`、`models/resize_dw3x3_best182_fp16_256x256.onnx`（fp16 导出）。
+
+## 23. encoder block 数 `[2,2,4,4]→[2,2,2,2]`：真实训练结果——同样无需补偿即可接受（记录于 2026-12-11）
+
+### 背景：light 侧已验证的编译安全性 + cycle 收益（`light_and_ai_vp.md`"减 block 数的轻量探测"一节）
+
+在 `resize_dw3x3_best182` 的 ONNX 上做纯结构性旁路探测（不裁剪任何权重数值，直接删 `enc3.2`/`enc3.3`/`enc4.2`/`enc4.3` 共 28 个节点、重接残差链，`scripts/pmrid_block_drop_probe_surgery.py`）：编译干净通过，256×256 单 PE `clean-timing` 实测 cycles 从 `resize_dw3x3_best182` 的 20,983,504 降到 **18,632,631（18.63ms）**，再快 **11.2%**；三项架构改动（Resize、depthwise 3×3、block 数）叠加后，单帧耗时从最初 ConvTranspose 基线的 24.81ms 降到 18.63ms，**总共快 24.9%**（FPS ~40.3→~53.7）。这次探测同样只回答编译/耗时问题，不代表画质。
+
+### 网络侧实现
+
+- `models/net_torch.py`：`Network` 新增 `encoder_num_blocks=(2,2,4,4)` 参数（默认不变）；新增 `drop_encoder_blocks`（纯 key 过滤，不改任何权重数值——和 light 侧"结构性旁路"完全对应，比 `crop_encoder_depthwise_weights` 的近似热启动更精确）、`infer_encoder_num_blocks`（从 checkpoint 自身 key 反推每个 stage 的 block 数）。`run_benchmark_pytorch.py`/`export_onnx.py` 同步补上自动探测。
+- 新建 `train_blockdrop_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第24节惯例）：热启动自 `epoch_best_182`（dw3x3，第22节），`drop_encoder_blocks` 截断 enc3/enc4 到 2 个 block，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
+
+### 结果
+
+**loss/色偏趋势**：loss 在 epoch 39 就进入平台期（0.7034），到 epoch 178（best，0.7027）基本没有再实质性改善——和前几次"训练更久不会继续突破"的规律一致。最后一个 epoch（199，loss 0.8657）比平台期明显差，是固定学习率下单 batch 的噪声，不是系统性回归。`bias_B` 全程稳定在 0.1384~0.1401，没有新的色偏问题。
+
+**PSNR/SSIM**（`dataset/benchmark/benchmark.json`，`epoch_best_178` 导出的 fp16 onnx，`tile_infer.py` 切块推理——这次和上一次 dw3x3 的结果走的是**同一条 pipeline**，口径一致，是干净对比）：
+
+| 架构 | PSNR | SSIM |
+|---|---|---|
+| dw3x3（`epoch_best_182`，第22节，同口径） | 39.50 dB | 0.9326 |
+| + block 数 `[2,2,2,2]`（`epoch_best_178`，本次） | **39.57 dB** | **0.9337** |
+
+没有掉点，反而略有提升——大概率是训练噪声范围内的波动，不代表砍 block 真的让画质变好了，但至少确认了没有明显代价。
+
+**主观视觉检查**：`dataset/test` 可视化（存在 scratchpad，未保留在仓库中）经用户目测确认：**主观效果可以接受，基本没有变化**。
+
+### 结论：无需补偿，建议采用
+
+和第22节 depthwise 3×3 那次一样，综合 light 侧 11.2%（叠加后总共 24.9%）的 cycle 收益和网络侧真实训练后主观画质无明显变化两方面，**encoder block 数 `[2,2,4,4]→[2,2,2,2]` 这个改动不需要额外补偿就可以采用**。目前确认的热启动链更新为：
+
+```
+torch_pretrained.ckp（原始 ConvTranspose）
+  → epoch_best_235（ResizeUpsample，第19节）
+  → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
+  → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，本节，已采用）
+```
+
+产出文件：`train_blockdrop_pytorch.py`（训练脚本）、`run_blockdrop_training.ps1`（后台启动器）、`models/checkpoints_resize_blockdrop/epoch_best_178.ckp`、`models/resize_blockdrop_best178_fp16_256x256.onnx`（fp16 导出）。
+
+## 24. 架构改动的标准工作流程（从第20~23节沉淀出来的可复用模板，记录于 2026-12-11；**本章固定放在文档最后一节，后续新架构改动的结果章节插在本章之前，不要接在本章后面**）
+
+这几次改动（Resize、encoder depthwise kernel size、encoder block 数）每次都是同一套流程，后续任何类似的架构改动（减通道数、提早下采样……）都按这个来，不用每次重新摸索；偏离这套流程踩过的坑也记在这里，避免重复踩。
+
+### 1. 决策依据：先看 light/ai_vp 侧的 dummy 探测结果，再决定要不要真实训练
+
+这些探测记录在 `light` 仓库的 `docs/light_and_ai_vp.md`（本机实际路径 `\\wsl.localhost\Ubuntu2404\home\douyuhan\workspace\light_261117\docs\light_and_ai_vp.md`，WSL 发行版/用户名/仓库 checkout 路径因机器而异，仅供参考）——每次 light/ai_vp 侧更新了新探测，都去读这份文档最新的章节，不要凭空猜测已经探测过哪些改动。
+
+任何候选架构改动，先让 light/ai_vp 侧在当前已采用架构的 ONNX 上做一次**纯图手术**的探测（不需要真实训练出的权重）：
+
+- **kernel_size 类改动**（比如 encoder depthwise 5×5→3×3）：对现有权重做 center-crop，dummy 权重，只用于编译+耗时验证。
+- **block 数/通道数类改动**：block 数甚至不需要碰权重数值——直接删节点、重接残差链即可（比 kernel_size 裁剪还彻底，light 侧称为"结构性旁路"）；通道数类改动因为要逐节点同步裁剪整条 stage 子图的张量维度，复杂度高得多（第22节"减通道数/减 block 数：原理和实现方式"一节已指出，这也是为什么会先选 block 数做探测）。
+- 探测要回答两件事：①编译是否通过、kernel 选型有没有退化到低效路径；②`clean-timing` 实测 cycles 收益多大。两者都过，才值得真实训练——dummy 探测本身**不代表画质**，画质永远留给网络侧真实训练后验证。
+- 已经验证过的一个重要性质（第22节"真实权重和 dummy 探测的 cycle 数逐字节相同"）：这台 VP 的 timing 由编译期静态调度（round/kernel-call 安排、tile 切分、DMA 大小）决定，只取决于计算图结构，和具体权重数值无关。这正是"可以先用 dummy 权重探测、放心把真实训练推迟到确认有收益之后"这个流程成立的根本原因——不用担心"真训练完权重分布变了，cycle 数会不会也变"。
+
+### 2. 每次训练都是新写一个独立脚本，从上一个已采用架构的权重热启动
+
+- **不修改 `train_pytorch.py`**——它保持最朴素的从零训练入口。查过 git 历史，`train_pytorch.py` 在 ResizeUpsample/PixelShuffle 那轮架构改动期间也从未被改过，这不是新规矩，是本来就有的惯例。
+- 每个架构改动对应一个独立的 `train_<改动名>_pytorch.py`（目前已有 `train_resize_upsample_pytorch.py`、`train_dw3x3_pytorch.py`、`train_blockdrop_pytorch.py`），只从 `train_pytorch.py`/`train_resize_upsample_pytorch.py` **import** 已有的函数（`add_data_aug_args`/`build_data_aug_options`/`get_loss_l1`/`load_bias_check_sample`/`compute_channel_bias`），不往这两个文件里塞新逻辑。
+- 除非改动本身只涉及一个新增算子（像最早 ResizeUpsample 那次，只需要训练新的 `upsample.conv`，其余层冻结），否则**全网络一起训练，不冻结任何层**——dw3x3/block 数这两次改动都动到了之前一直冻结的 encoder 本身，必须参与训练。
+- **热启动链**：每次都从"上一个已经确定要采用的架构"的 best checkpoint 开始，不是从随机初始化、也不是从头回到最初的 `torch_pretrained.ckp`。目前的链条：
+
+  ```
+  torch_pretrained.ckp（原始 ConvTranspose）
+    → epoch_best_235（ResizeUpsample，第19节）
+    → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
+    → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，第23节，已采用）
+    → （下一个候选改动，待定）
+  ```
+
+- 权重形状不匹配的部分，用 `models/net_torch.py` 里对应的转换函数做热启动——`crop_encoder_depthwise_weights`（kernel 裁小，center-crop，近似热启动）、`drop_encoder_blocks`（block 变少，纯 key 过滤，不改任何权重数值，是精确的，不是近似），需要的话可以叠加使用；其余权重原样加载，不重新初始化。`run_benchmark_pytorch.py`/`export_onnx.py` 都配了对应的 `infer_encoder_kernel_size`/`infer_encoder_num_blocks`，从 checkpoint 自身形状自动探测架构参数，不需要手动告诉这两个脚本当前是哪个变体。
+
+### 3. 训练超参数 + 需要记录进 CSV 的项
+
+- 超参数目前统一：`--batch-size 4 --learning-rate 1e-4 --num-epoch 200`，数据集固定 `dataset/SID_Sony_raw`（231张）。`--batch-size 4`/`--learning-rate 1e-4` 直接沿用 `train_resize_upsample_pytorch.py` 自己的默认值；`--num-epoch 200` 是 dw3x3/block 数这两次新实验自己定的，量级上对标 ResizeUpsample 续训总共跑到的 235 个 epoch，不是哪个脚本的硬编码默认。**如果某次新改动训练出来明显不收敛或震荡过大，要重新考虑这组默认值，不要无脑照搬**。
+- `epoch_history.csv` 固定六列：`epoch,mean_loss,bias_R,bias_Gr,bias_Gb,bias_B`——这是 `train_resize_upsample_pytorch.py` 原本就有的格式（第18/19节，色偏诊断用），dw3x3/block 数两个新脚本直接复用同一格式，不是重新设计。
+- **每个 epoch 都要存一次 checkpoint，不能隔几个 epoch 才存一次**——dw3x3 第一次训练时图省事用了 `--save-every 25`，被指出偏离了 `checkpoints_resize_upsample_unfrozen` "每个 epoch 都存" 的既有惯例，已经改正（并且从 `train_pytorch.py` 里撤回了相关改动，只放在各自独立的训练脚本里），不要再犯。loss 最低的 epoch 额外存一份 `epoch_best_N.ckp` 并自动删除旧的 best，保证任意时刻只有一个 best 文件。
+
+### 4. 训练完成后要做的检查
+
+1. **loss/色偏趋势**：读 `epoch_history.csv`，确认 best epoch 和 last epoch 是不是同一个（目前每次都不是）、loss 什么时候进入平台期、`bias_B` 有没有出现新的漂移。
+2. **导出 fp16 onnx**：`export_onnx.py --dtype fp16`，用 best checkpoint。
+3. **真实 PSNR/SSIM**：`tile_infer.py --onnx <fp16导出> --benchmark dataset/benchmark/benchmark.json`（`tile_infer.py` 已经补上了和 `run_benchmark_pytorch.py` 同一套逐 ROI 算法的 PSNR/SSIM 计算，不再只有可视化/`--compare-full` diff）。**必须走 fp16 onnx + `tile_infer.py` 这条路径，不要直接用训练出的 `.ckp` 走 `run_benchmark_pytorch.py`**——两条路径不是同一个 pipeline（fp16 转换本身、以及切块推理的 seam 误差，都会引入和架构改动本身无关的额外误差），dw3x3 那次混用过一次，已经被指出口径不一致（见第22节 PSNR/SSIM 小节的说明），拿到的数字只能做参考，不是干净的架构对比；如果需要干净对比，要把"上一个已采用架构"也重新按同一条 fp16 onnx + `tile_infer.py` 流程跑一遍，不能直接复用它历史上用别的 pipeline 跑出的数字。
+4. **`dataset/test` 主观可视化**：`tile_infer.py --save-dir <目录> --benchmark dataset/test/meta_info.json`，产出图片交给用户目测——**这是目前这几次改动里真正起决定作用的判断依据**，尤其是在 PSNR/SSIM 数字口径不统一、无法直接下结论的时候。**这类中间测试产出一律存到 Claude 的 scratchpad 临时目录，不保留在仓库里**。
+5. 只有主观画质通过、且 light 侧 dummy 探测已经给出正向 cycle 收益，才在本文档里新增一节定案，把这次的 checkpoint 设为下一次改动的热启动起点；如果画质不过，再回头考虑要不要加补偿（深度/通道数/感受野），不要在没有真实训练数据支撑的情况下预先设计补偿方案。
+
+### 5. Claude 怎么监测后台训练，以及踩过的一个坑（"监测被 kill 了≠训练被 kill 了"）
+
+- **训练进程本身**：这台机器 CPU-only，一次训练跑 200 epoch 要 1~2 小时量级，不能用会随对话/工具调用生命周期结束的方式启动。统一做法是写一个 `run_<改动名>_training.ps1`，用 PowerShell 的 `Start-Process`（`-WindowStyle Hidden`，stdout/stderr 重定向到 `models/checkpoints_<改动名>_stdout.log`）启动一个**真正独立于任何会话/工具调用的后台进程**——这个进程不会因为发起它的那次工具调用返回、或者这次对话被压缩/重启而被牵连杀掉。第一次 dw3x3 实验图省事直接用 Bash 的 `run_in_background` 启动训练本体，结果那个任务被 `killed` 掉、训练也跟着没了（只跑到 epoch 50）——这是教训，不要再用 Bash 后台任务直接跑训练本体，只能用来跑"监测"脚本（见下一条）。
+- **监测训练进度**：`Start-Process` 启动的独立进程不会在结束时给 Claude 发通知（这一点和 Bash `run_in_background` 不一样），所以需要额外起一个轮询脚本——用 Bash `run_in_background` 跑一个 `while true` 循环，每 30 秒检查一次：①最后一个 epoch 的 checkpoint 文件是否已经出现（比如 `epoch_199.ckp`，代表训练正常跑完）；②如果文件没出现，再检查 python 进程是否还在（`Get-Process python`），如果进程也没了，说明训练中途异常退出，同样跳出循环——两个条件任一满足就结束轮询并让 Claude 收到一次通知，不用一直人工去看。
+- **踩过的坑，必须记住**：这个"监测轮询脚本"本身也是一个 Bash 后台任务，**它自己也可能被 `killed`**（比如会话重启/上下文压缩），和它监测的训练进程是不是还活着是两件完全独立的事。实际发生过一次：监测脚本收到 `killed` 通知，但直接检查发现训练其实早就正常跑完了（`epoch_199.ckp` 已经生成，所有 200 个 epoch 的记录都在 `epoch_history.csv` 里，python 进程已经正常退出）——**`killed` 通知只说明"监测这件事被打断了"，不能当作"训练被打断了"的证据**。收到任何监测任务的 `killed`/异常通知后，第一步永远是直接核实训练的真实状态（`Get-Process python` 看进程在不在、`ls` checkpoint 目录看最新文件和 epoch 号、`tail epoch_history.csv` 看记录到哪一行），而不是假设训练也跟着挂了就去重启整个训练。如果核实下来训练确实还在正常跑，只需要重新起一个监测轮询脚本接着等，训练本体完全不受影响，不需要也不应该重新训练。**后来真的又发生了一次同样的情况（block 数实验的监测任务也被 `killed`），按这条流程核实后确认训练完全正常，只是重新起了监测，没有重新训练——流程本身已经验证有效，不是纸面推演。**
