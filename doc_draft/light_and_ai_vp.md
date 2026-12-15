@@ -424,9 +424,10 @@ Add               4    3,526,596    1.8%    3,492,207   99.0%
 
 1. ✅ **`ConvTranspose` → `Resize`+1×1 卷积**——已完成并验证，见后面一节，cycle 数小幅下降（~1.6%）。
 2. ✅ **encoder depthwise 5×5→3×3**——已完成并验证（真实训练权重 `resize_dw3x3_best182`，见后面"depthwise tap 数裁剪"一节），cycle 数下降 14.0%，画质确认正常，可以定案采用。
-3. ✅ **encoder block 数 `[2,2,4,4]→[2,2,2,2]`**——已完成并验证（真实训练权重 `resize_blockdrop_best178`，见后面"减 block 数"一节），cycle 数再降 11.2%，画质确认可接受，可以定案采用。减通道数、提早下采样这两条还没探测；减通道数的探测比前两项都更费工（下游维度要逐节点同步裁剪，见"减通道数/减 block 数：原理和实现方式"一节），仍是接下来数据支持力度最高、但实现成本也最高的方向。
-4. **暂不优先**（都是编译器/硬件侧的事，不是网络侧要补的差距，等 `light`/`ai_vp` 自身能力迭代后再回来验证）：2-PE 切分（`light` 当前多 PE 机制面向 transformer 设计，对纯卷积网络 `--num-pe 2` 大概率切不动卷积这 98%+ 的 cycles）、调度 gap、未融合的残差 Add（已验证不是融合候选，理论上限只有 1.8% 总时间，比 `ConvTranspose` 那次的 4.7% 还小——即使教会 codegen 做"非 conv 前驱 + Add"这种新融合模式也划不来优先做）、int8（硬件同事反馈 `light` 对 int8 的支持目前还不成熟）。
-5. **纯投机、无数据支持**：ShiftNet 式"无参数空间 shift + 纯 1×1 卷积"，取决于这颗芯片 DMA/寻址单元是否支持廉价的偏移读取，没人验证过。
+3. ✅ **encoder block 数 `[2,2,4,4]→[2,2,2,2]`**——已完成并验证（真实训练权重 `resize_blockdrop_best178`，见后面"减 block 数"一节），cycle 数再降 11.2%，画质确认可接受，可以定案采用。
+4. ✅ **Combo B（encoder block 数 `[2,2,2,2]→[2,2,1,1]` + `dec1.decode_conv` 去掉）**——已完成并验证（真实训练权重 `resize_comboB_best186`，见后面"逐 block 消融候选的 cycle 数探测"一节），cycle 数再降 6.30%（相对 `resize_blockdrop_best178`；叠加后相对最初基线共 29.6%），网络侧确认 PSNR/SSIM 无明显掉点，主观画质"边缘伪色稍重但可接受"——是目前几次架构改动里第一次伴随可感知（但可接受）代价的一次，已采用。减通道数、提早下采样这两条还没探测；减通道数的探测比前几项都更费工（下游维度要逐节点同步裁剪，见"减通道数/减 block 数：原理和实现方式"一节），仍是接下来数据支持力度最高、但实现成本也最高的方向。
+5. **暂不优先**（都是编译器/硬件侧的事，不是网络侧要补的差距，等 `light`/`ai_vp` 自身能力迭代后再回来验证）：2-PE 切分（`light` 当前多 PE 机制面向 transformer 设计，对纯卷积网络 `--num-pe 2` 大概率切不动卷积这 98%+ 的 cycles）、调度 gap、未融合的残差 Add（已验证不是融合候选，理论上限只有 1.8% 总时间，比 `ConvTranspose` 那次的 4.7% 还小——即使教会 codegen 做"非 conv 前驱 + Add"这种新融合模式也划不来优先做）、int8（硬件同事反馈 `light` 对 int8 的支持目前还不成熟）。
+6. **纯投机、无数据支持**：ShiftNet 式"无参数空间 shift + 纯 1×1 卷积"，取决于这颗芯片 DMA/寻址单元是否支持廉价的偏移读取，没人验证过。
 
 **排查建议：** 第 4 步如果失败，大概率卡在这几个地方之一：`source env.sh` 没找到 Spike 二进制（检查第 2 步的产物路径，注意上面提到的 checkout 布局差异）、Python 环境没有 `onnx`/`onnxruntime`、`Models/pmrid/` 下没有 `pmrid_fp16.onnx`（`prepare_pmrid.py` 还没跑，或者 `--src` 指的上游文件在这台机器上根本不存在——见"第 0 步"）、`clang not found`（`LIGHT_LLVM_TOOLCHAIN` 没指向一份同时带 MLIR 和 RISC-V sysroot 的完整工具链——参考上面"本地没有内部 SDK 时"那节编一份 `~/opt/llvm-full`）。如果改用 `tiny_bert` 这个备选例子，额外需要 `torch`/`transformers`，而且可能报 `unsupported ops: ...`（模型导出脚本用的 `torch`/`transformers` 版本比脚本写的时候新，需要类似 `dynamo=False` 和改写 attention mask 构造那样的兼容性改动）。先用 `./build/lightc run --manifest <outdir>/manifest.json` 走纯 CPU 参考路径能排除是不是模型/编译本身的问题（而不是 Spike/工具链的问题）。
 
@@ -576,3 +577,26 @@ PMRID 侧随后用同样的架构（encoder block 数 `[2,2,2,2]`）重新训练
 - decoder 没有"block 数"这个旋钮：查过 `resize_blockdrop_best178` 的 ONNX（`/dec1/decode_conv/...`），每个 `DecoderStage` 的 `decode_conv` 是固定的两个 depthwise+pointwise 子卷积，不是像 encoder 那样的可变长度 block 列表。decoder 侧要探测深度冗余，单位是"砍掉 `decode_conv` 的两个子卷积之一"，是和 encoder 不同形状的改动，需要单独写 splice 逻辑，不能直接套用现有脚本。
 
 **流程上的结论**：网络研究侧先用"逐 block ablation + PSNR"跑出一份全网络重要性排名，把排名靠后的候选交过来；`light` 侧的角色和之前一致——只负责对网络侧选定的候选，用图手术方法快速给出真实 cycle 数，不负责判断"哪里该砍"。
+
+### 逐 block 消融候选的 cycle 数探测（记录于 2026-12-14）
+
+网络研究侧按上面这套流程，在 `resize_blockdrop_best178` 上对全网络所有可消融的残差单元（`enc{1..4}.{1..num_blocks-1}`、`dec{1..4}.decode_conv`、`out0`）逐一零训练旁路，在 `dataset/test`（8 样本）和 `dataset/benchmark`（39 样本）两个数据集上交叉验证排名（`PMRID_arch_mod.md` 第24节）。排名前两位、两数据集一致确认"近乎无损"或"代价很小"的候选交了过来：
+
+- **Combo A**：旁路 `enc4.1`（`enc4` 剩的最后一个 block）+ `dec1.decode_conv`（整体跳过，不拆分内部两个子卷积）——两数据集上掉分都在噪声量级（≤0.0007 dB）。
+- **Combo B**：Combo A 再加上 `enc3.1`——一个小而一致的真实代价（两数据集都在 -0.07~-0.12 dB），测出来看这部分代价能换多少额外 cycle 收益。
+
+两者先在 `resize_blockdrop_best178` 的 ONNX 上做结构性旁路探测（纯节点删除+残差链重接，不碰权重），编译干净，Spike 自洽 cosine 正常，走 dig2 健康路径。
+
+**256×256、单 PE `clean-timing` 实测（结构性旁路探测阶段）**：
+
+| 架构 | cycles | ms | 相对 `resize_blockdrop_best178` | 相对最初基线 |
+|---|---|---|---|---|
+| `resize_blockdrop_best178`（当前已采用） | 18,632,631 | 18.63 | — | 快 24.9% |
+| + Combo A（`enc4.1`+`dec1.decode_conv`，近乎无损） | 18,128,066 | 18.13 | 快 2.71% | 快 26.9% |
+| + Combo B（Combo A + `enc3.1`，有小幅 PSNR 代价） | 17,458,987 | 17.46 | 快 6.30% | 快 29.6% |
+
+Combo B 比 Combo A 多砍 `enc3.1` 一个 block，多拿到了 3.69%（`18,128,066→17,458,987`）的额外收益——比单独 Combo A 的 2.71% 还高，说明"多付一点 PSNR 代价"在这个候选上换汇率不差，这也是网络侧选 Combo B（而非更保守的 Combo A）投入真实训练的直接依据。
+
+**真实训练结果（`resize_comboB_best186`，记录于 2026-12-15）**：PMRID 侧按 Combo B 的配置重新训练（`PMRID_arch_mod.md` 第25节），PSNR/SSIM 在两个数据集上均无明显掉点（`dataset/benchmark` 还略有提升），主观视觉检查确认"边缘伪色稍微重了一点点，但可接受"——这是目前几次架构改动里第一次伴随可感知代价的一次，不是无损改动。Spike cosine `0.999998033`，`minstret` 和结构性旁路探测时逐字节相同；`clean-timing` 实测 **17,458,987 cycles，和探测时完全一致**——再次印证"timing 只取决于计算图结构、与权重数值无关"。
+
+**结论：Combo B（`encoder block 数 [2,2,2,2]→[2,2,1,1]` + `dec1.decode_conv` 去掉）耗时上明显受益（6.30%，叠加后相对最初基线共 29.6%），画质代价确认可接受，可以定案采用**。探测用的结构性旁路脚本和产物（`pmrid_ablation_combo_probe_surgery.py`、`fp16_resize_ablation_comboA_probe`/`comboB_probe` 相关文件）在确认真实权重结果一致后已清理，不再保留。

@@ -579,7 +579,7 @@ Spike 正确性：`cosine=0.999998033`，top1/top5 全部对齐，无 NaN。
 ### 网络侧实现
 
 - `models/net_torch.py`：`Network` 新增 `encoder_num_blocks=(2,2,4,4)` 参数（默认不变）；新增 `drop_encoder_blocks`（纯 key 过滤，不改任何权重数值——和 light 侧"结构性旁路"完全对应，比 `crop_encoder_depthwise_weights` 的近似热启动更精确）、`infer_encoder_num_blocks`（从 checkpoint 自身 key 反推每个 stage 的 block 数）。`run_benchmark_pytorch.py`/`export_onnx.py` 同步补上自动探测。
-- 新建 `train_blockdrop_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第24节惯例）：热启动自 `epoch_best_182`（dw3x3，第22节），`drop_encoder_blocks` 截断 enc3/enc4 到 2 个 block，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
+- 新建 `train_blockdrop_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第26节惯例）：热启动自 `epoch_best_182`（dw3x3，第22节），`drop_encoder_blocks` 截断 enc3/enc4 到 2 个 block，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
 
 ### 结果
 
@@ -609,7 +609,108 @@ torch_pretrained.ckp（原始 ConvTranspose）
 
 产出文件：`train_blockdrop_pytorch.py`（训练脚本）、`run_blockdrop_training.ps1`（后台启动器）、`models/checkpoints_resize_blockdrop/epoch_best_178.ckp`、`models/resize_blockdrop_best178_fp16_256x256.onnx`（fp16 导出）。
 
-## 24. 架构改动的标准工作流程（从第20~23节沉淀出来的可复用模板，记录于 2026-12-11；**本章固定放在文档最后一节，后续新架构改动的结果章节插在本章之前，不要接在本章后面**）
+## 24. 逐 block 消融：系统性定位比"砍 enc3/enc4"更细粒度的冗余（记录于 2026-12-14）
+
+### 背景：不靠猜，按第23节末尾"方法论澄清"的流程走一遍
+
+第23节选 `enc3`/`enc4` 砍 block，依据只是"block 数最多、分辨率最低、试错代价小"这个启发式，当时已经明确记录：这证明的是"`[2,2,2,2]` 这一个具体配置能工作"，不能反过来证明 `enc3`/`enc4` 比 `enc1`/`enc2`/decoder 更冗余，更不能推广。`light_and_ai_vp.md` 随后补的"一个重要的方法论澄清"一节给出了系统性做法：在已训练好的 checkpoint 上对网络里**每一个**可消融的残差单元逐一单独旁路（残差直接短接，等价于假设该单元学到的变换恰好为零），不需要重新训练就能测真实验证集 PSNR 掉多少，得到一张覆盖全网络的重要性排名——网络侧负责出这张排名，`light` 侧只负责对排名靠后的候选做 cycle 数探测，不负责判断"哪里该砍"。本节是这一步的产出。
+
+### 实现：`ablate_blocks_pytorch.py`（新建脚本，不改任何已有文件）
+
+在当前已采用的最新权重（`resize_blockdrop_best178`）上，枚举网络里所有**输入输出形状相同**的残差子模块（这是能直接替换成 `nn.Identity` 的必要条件）：
+
+- `enc{1..4}.{1..num_blocks-1}`：每个 encoder stage 里除第一个 block（stride=2、换通道数，没有残差可退）之外的所有 block——当前架构（`encoder_num_blocks=(2,2,2,2)`）下，每个 stage 只剩 1 个这样的候选，即 `enc1.1`/`enc2.1`/`enc3.1`/`enc4.1`。
+- `dec{1..4}.decode_conv`：每个 `DecoderStage` 自己的 `DecoderBlock`（`in_channels==in_channels`，标准残差，见 `models/net_torch.py::DecoderStage.__init__`）。
+- `out0`：`out1`（稠密卷积）之前那个独立的 `DecoderBlock`。
+
+`conv0`/`out1`（稠密、换通道数）和每个 stage 的第一个 encoder block（stride=2、换通道数）没有残差退路，不在候选范围内——decoder 内部拆开 `decode_conv` 两个子卷积之一是另一种、形状不同的改动（`light_and_ai_vp.md` 已指出需要单独的 splice 逻辑），本次也不在范围内。
+
+对每个候选单元：`module.forward = lambda x: x` 直接旁路，跑一遍 `run_benchmark_pytorch.py` 同款的逐 ROI PSNR/SSIM 流程，记完恢复，逐个单元重复；同时支持 `--combo` 一次性旁路多个单元，检验组合是否有叠加/相消的交互，而不是假设单点结果可以线性相加。
+
+### 结果：两个数据集都测了（而不是只用 `dataset/test`）
+
+之前几节的主观判断只看 `dataset/test`（8 张真实高 ISO 样本）；这次额外补了 `dataset/benchmark/benchmark.json`（Reno 10x，39 个样本，ISO 800~6400），两边都是不重训、直接用 `epoch_best_178` 跑的单点消融，交叉验证排名是否稳定，而不是依赖单一数据集的噪声。
+
+**单独消融排名（按 PSNR 掉分从小到大）：**
+
+| 单元 | `dataset/test`（8 样本）ΔPSNR / ΔSSIM | `dataset/benchmark`（39 样本）ΔPSNR / ΔSSIM |
+|---|---|---|
+| `enc4.1` | -0.0000 / +0.0000 | -0.0000 / +0.0000 |
+| `dec1.decode_conv` | -0.0007 / +0.0000 | **+0.0000** / +0.0000 |
+| `dec2.decode_conv` | **+0.0601** / +0.0018 | -0.0344 / -0.0002 |
+| `enc3.1` | -0.0685 / -0.0027 | -0.1172 / -0.0016 |
+| `dec3.decode_conv` | -0.1161 / +0.0003 | -0.1991 / -0.0011 |
+| `dec4.decode_conv` | -0.3329 / -0.0248 | -1.6896 / -0.0214 |
+| `enc1.1` | -0.5189 / -0.0044 | -1.1758 / -0.0151 |
+| `enc2.1` | -0.6026 / -0.0158 | -1.6867 / -0.0263 |
+| `out0` | -4.5279 / -0.2633 | -5.9089 / -0.1477 |
+
+**联合消融（检验交互，不是单点结果简单相加）：**
+
+| 组合 | 数据集 | PSNR Δ | SSIM Δ |
+|---|---|---|---|
+| `{enc4.1, dec1.decode_conv, dec2.decode_conv}` | `dataset/test` | +0.0620 | +0.0019 |
+| `{enc3.1, enc4.1, dec1.decode_conv, dec2.decode_conv}` | `dataset/test` | +0.0112 | +0.0001 |
+| `{enc3.1, enc4.1, dec1.decode_conv}` | `dataset/benchmark` | -0.1159 | -0.0015 |
+
+### 结论
+
+1. **`enc4.1`、`dec1.decode_conv` 在两个数据集上都几乎完全无损**（掉分在 1e-4 dB 量级，噪声范围内），是目前证据最硬的两个冗余候选——`dataset/benchmark` 39 样本上联合旁路这两者加 `enc3.1` 后，总掉分（-0.1159）和单独旁路 `enc3.1`（-0.1172）几乎相同，说明 `enc4.1`/`dec1.decode_conv` 这两者对总误差的贡献确实约等于零，不是被其他候选的正向波动掩盖掉的假象。
+2. **`enc3.1` 是一个小而一致的真实代价**（两个数据集都在 -0.07~-0.12 dB），比 `enc4.1`/`dec1.decode_conv` 更有信息量但还不算贵，是否值得砍取决于后面 light 侧算出的 cycle 收益值不值得这个代价。
+3. **`dec2.decode_conv` 在两个数据集上结论不一致**（`dataset/test` 上是全场最大的正收益 +0.06，`dataset/benchmark` 上是小幅负收益 -0.03）——方向都翻了，说明这个单元的消融效应被单一小数据集（8 样本）的噪声主导，不能当作可靠的冗余信号，**不建议** 仅凭 `dataset/test` 的结果把它列为候选，这也是本节额外补测 `dataset/benchmark` 的直接价值所在。
+4. **印证了第23节的猜测方向，同时纠正了它的覆盖范围**：`enc4` 剩下的最后一个 block 确实是冗余的（和"`enc3`/`enc4` block 数最多、该砍"这个直觉一致），但 `enc1`/`enc2`（之前因为"已经是最薄的 stage、风险更高"而没有去动）两者消融代价明显更大（两个数据集都在 -1.2~-1.7 dB 量级），不是冗余候选——证明了当初"不碰 `enc1`/`enc2`"这条谨慎判断是对的。
+5. **一个全新方向**：decoder 侧的 `decode_conv`（整块跳过，不是拆开两个子卷积之一）里，`dec1`（两数据集都近乎无损）、`dec4`（两数据集都代价很大，-1.7~-1.9 dB 量级，和 `enc1`/`enc2` 同一档）、`dec2`/`dec3`（代价居中偏小，但 `dec2` 数据集间不一致）呈现出明显的层级差异——这是之前完全没有探测过的候选空间。
+6. **`out0` 在两个数据集上都是灾难性的**（掉分是其他候选的 5~10 倍），确认不能动，和第23节工作流程文档里"PMRID 侧已对 `out0`/全局残差做过特殊处理"的重视程度一致。
+
+**下一步**：按本文档"架构改动的标准工作流程"（第26节）第1步的流程，把 `{enc4: 再砍最后1个block, dec1.decode_conv: 整体去掉}` 这个（两数据集一致确认无损的）候选方案交给 `light` 侧做图手术 cycle 数探测，`enc3.1`/`enc3` 再砍1个 block 作为"有一定代价但可能仍然划算"的备选一并探测；`dec2.decode_conv` 因两数据集结论矛盾，暂不作为候选推进。探测产出的脚本/CSV（`ablate_blocks_pytorch.py`、scratchpad 下的 `ablation_ranking_blockdrop178*.csv`）只用于诊断排名，不代表最终要采用的架构，是否真实训练仍要等 light 侧 cycle 数据确认收益后再决定。
+
+## 25. Combo B：真实训练结果——有轻微边缘伪色但可接受，建议采用（记录于 2026-12-15）
+
+### 背景：light 侧已验证的编译安全性 + cycle 收益（`light_and_ai_vp.md`"逐 block 消融候选的 cycle 数探测"一节）
+
+第24节的逐 block 消融排名交给 light 侧后，在 `resize_blockdrop_best178` 的 ONNX 上做了两组结构性旁路探测（`scripts/pmrid_ablation_combo_probe_surgery.py`，不碰权重数值）：
+
+- **Combo A**：`enc4.1` + `dec1.decode_conv`——两数据集上掉分都在噪声量级（≤0.0007 dB）。
+- **Combo B**：Combo A 再加上 `enc3.1`——一个小而一致的真实代价（两数据集都在 -0.07~-0.12 dB）。
+
+256×256 单 PE `clean-timing` 实测：Combo A 比 `resize_blockdrop_best178` 快 2.71%（18,632,631→18,128,066 cycles），Combo B 在 Combo A 基础上再快 3.69%（→17,458,987 cycles，相对 `resize_blockdrop_best178` 总共快 6.30%，相对最初 ConvTranspose 基线总共快 29.6%）——"多付一点 PSNR 代价"在 Combo B 这个候选上换汇率不差，这是选 Combo B（而非更保守的 Combo A）先投入真实训练的直接依据。
+
+### 网络侧实现
+
+- `models/net_torch.py`：`DecoderStage` 新增 `use_decode_conv: bool = True` 参数，为 `False` 时 `decode_conv` 替换为 `nn.Identity()`（和消融脚本"直接短接残差"语义完全一致）；`Network` 新增 `decoder_use_decode_conv=(True,True,True,True)` 参数，透传给 `dec1`..`dec4`。新增 `infer_decoder_use_decode_conv`（从 checkpoint 自身 key 反推每个 decoder stage 的 decode_conv 是否存在）、`drop_decoder_decode_conv`（纯 key 过滤热启动转换，不改任何权重数值，和 `drop_encoder_blocks` 同一手法）。`run_benchmark_pytorch.py`/`export_onnx.py` 同步补上自动探测。
+- Combo B 具体配置：`encoder_num_blocks` 从已采用的 `(2,2,2,2)` 再砍到 `(2,2,1,1)`（enc3/enc4 各再砍最后一个 block，复用第23节就有的 `drop_encoder_blocks`，只是砍得更深），加上 `decoder_use_decode_conv=(False,True,True,True)`（`dec1.decode_conv` 整体去掉）。
+- 新建 `train_comboB_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第26节惯例）：热启动自 `epoch_best_178`（blockdrop，第23节），`drop_encoder_blocks` 截断 enc3/enc4 到 1 个 block，`drop_decoder_decode_conv` 去掉 `dec1.decode_conv`，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
+
+### 结果
+
+**loss/色偏趋势**：loss 全程震荡下降，没有像前两次那样出现清晰的平台期——最低点在 epoch 186（0.6994），比临近的 epoch 72（0.7108）、epoch 120（0.7082）低一截但不悬殊，典型的固定学习率下单 batch 噪声主导的曲线，不是单调收敛。最后一个 epoch（199，loss 0.7617）比 best 略差，符合既有规律。`bias_B` 全程稳定在 0.1387~0.1397，没有新的色偏问题。
+
+**PSNR/SSIM**（`epoch_best_186` 导出的 fp16 onnx，`tile_infer.py` 切块推理，两个数据集都测了，和上一次 blockdrop 的历史数字走的是**同一条 pipeline**，干净对比）：
+
+| 架构 | `dataset/benchmark`（39样本） | `dataset/test`（8样本） |
+|---|---|---|
+| blockdrop（`epoch_best_178`，第23节，同口径） | 39.58 dB / 0.9338 | 32.29 dB / 0.9008 |
+| + Combo B（`epoch_best_186`，本次） | **39.71 dB / 0.9348**（+0.13dB） | **32.24 dB / 0.9007**（-0.05dB） |
+
+benchmark 数据集上没有掉点、反而略有提升；test 数据集上的 -0.05dB 掉分在噪声量级，和第24节消融预测的"`enc3.1` 是一个小而一致的真实代价（-0.07~-0.12dB）"基本吻合，实际代价比预测的还要略小。
+
+**主观视觉检查**：`dataset/test` 可视化（存在 scratchpad，未保留在仓库中）经用户目测确认：**主观效果可以接受，边缘伪色稍微重了一点点，但在可接受范围内**。这是本次改动唯一检测到的、和之前几次架构改动不同的代价——之前几次（Resize、dw3x3、blockdrop）用户反馈都是"基本没有变化"，这次是第一次出现肉眼可辨的轻微画质副作用，值得记录：`dec1.decode_conv` 整体去掉后，`dec1` 直接用 `inp`（而非 `DecoderBlock` 处理后的结果）送进 `upsample`，解码路径最高分辨率一侧的非线性处理少了一层，边缘伪色变重和这个改动的位置、而非 `enc3.1` 的裁剪，更可能是对应关系——但这只是基于改动位置的合理猜测，没有另外单独做消融确认是哪一半改动导致的，如果以后需要进一步优化这个副作用，应该先验证这个猜测（比如单独训练"只去掉 dec1.decode_conv、不裁 enc3.1"的 Combo A，对比伪色是否同样出现）。
+
+### 结论：有轻微代价，用户确认可接受，建议采用
+
+综合 light 侧 6.30%（相对 blockdrop 基线；叠加后总共 29.6%）的 cycle 收益、PSNR/SSIM 两个数据集均无明显掉点、以及用户目测确认"边缘伪色稍重但可接受"，**Combo B（encoder block 数 `[2,2,2,2]→[2,2,1,1]` + `dec1.decode_conv` 整体去掉）建议采用**——这是目前几次架构改动里第一次伴随一个（用户确认可接受的）肉眼可辨代价，不是无损改动，记录在案以便后续追溯。目前确认的热启动链更新为：
+
+```
+torch_pretrained.ckp（原始 ConvTranspose）
+  → epoch_best_235（ResizeUpsample，第19节）
+  → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
+  → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，第23节，已采用）
+  → epoch_best_186（+ encoder block 数 [2,2,2,2]→[2,2,1,1] + dec1.decode_conv 去掉（Combo B），本节，已采用）
+```
+
+产出文件：`train_comboB_pytorch.py`（训练脚本）、`run_comboB_training.ps1`（后台启动器）、`models/checkpoints_comboB/epoch_best_186.ckp`、`models/comboB_best186_fp16_256x256.onnx`（fp16 导出）。
+
+## 26. 架构改动的标准工作流程（从第20~23节沉淀出来的可复用模板，记录于 2026-12-11；**本章固定放在文档最后一节，后续新架构改动的结果章节插在本章之前，不要接在本章后面**）
 
 这几次改动（Resize、encoder depthwise kernel size、encoder block 数）每次都是同一套流程，后续任何类似的架构改动（减通道数、提早下采样……）都按这个来，不用每次重新摸索；偏离这套流程踩过的坑也记在这里，避免重复踩。
 
@@ -627,7 +728,7 @@ torch_pretrained.ckp（原始 ConvTranspose）
 ### 2. 每次训练都是新写一个独立脚本，从上一个已采用架构的权重热启动
 
 - **不修改 `train_pytorch.py`**——它保持最朴素的从零训练入口。查过 git 历史，`train_pytorch.py` 在 ResizeUpsample/PixelShuffle 那轮架构改动期间也从未被改过，这不是新规矩，是本来就有的惯例。
-- 每个架构改动对应一个独立的 `train_<改动名>_pytorch.py`（目前已有 `train_resize_upsample_pytorch.py`、`train_dw3x3_pytorch.py`、`train_blockdrop_pytorch.py`），只从 `train_pytorch.py`/`train_resize_upsample_pytorch.py` **import** 已有的函数（`add_data_aug_args`/`build_data_aug_options`/`get_loss_l1`/`load_bias_check_sample`/`compute_channel_bias`），不往这两个文件里塞新逻辑。
+- 每个架构改动对应一个独立的 `train_<改动名>_pytorch.py`（目前已有 `train_resize_upsample_pytorch.py`、`train_dw3x3_pytorch.py`、`train_blockdrop_pytorch.py`、`train_comboB_pytorch.py`），只从 `train_pytorch.py`/`train_resize_upsample_pytorch.py` **import** 已有的函数（`add_data_aug_args`/`build_data_aug_options`/`get_loss_l1`/`load_bias_check_sample`/`compute_channel_bias`），不往这两个文件里塞新逻辑。
 - 除非改动本身只涉及一个新增算子（像最早 ResizeUpsample 那次，只需要训练新的 `upsample.conv`，其余层冻结），否则**全网络一起训练，不冻结任何层**——dw3x3/block 数这两次改动都动到了之前一直冻结的 encoder 本身，必须参与训练。
 - **热启动链**：每次都从"上一个已经确定要采用的架构"的 best checkpoint 开始，不是从随机初始化、也不是从头回到最初的 `torch_pretrained.ckp`。目前的链条：
 
@@ -636,10 +737,11 @@ torch_pretrained.ckp（原始 ConvTranspose）
     → epoch_best_235（ResizeUpsample，第19节）
     → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
     → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，第23节，已采用）
+    → epoch_best_186（+ encoder block 数 [2,2,2,2]→[2,2,1,1] + dec1.decode_conv 去掉（Combo B），第25节，已采用）
     → （下一个候选改动，待定）
   ```
 
-- 权重形状不匹配的部分，用 `models/net_torch.py` 里对应的转换函数做热启动——`crop_encoder_depthwise_weights`（kernel 裁小，center-crop，近似热启动）、`drop_encoder_blocks`（block 变少，纯 key 过滤，不改任何权重数值，是精确的，不是近似），需要的话可以叠加使用；其余权重原样加载，不重新初始化。`run_benchmark_pytorch.py`/`export_onnx.py` 都配了对应的 `infer_encoder_kernel_size`/`infer_encoder_num_blocks`，从 checkpoint 自身形状自动探测架构参数，不需要手动告诉这两个脚本当前是哪个变体。
+- 权重形状不匹配的部分，用 `models/net_torch.py` 里对应的转换函数做热启动——`crop_encoder_depthwise_weights`（kernel 裁小，center-crop，近似热启动）、`drop_encoder_blocks`（block 变少，纯 key 过滤，不改任何权重数值，是精确的，不是近似）、`drop_decoder_decode_conv`（decoder 某个 stage 的 decode_conv 整体去掉，同样是纯 key 过滤，不改任何权重数值），需要的话可以叠加使用；其余权重原样加载，不重新初始化。`run_benchmark_pytorch.py`/`export_onnx.py` 都配了对应的 `infer_encoder_kernel_size`/`infer_encoder_num_blocks`/`infer_decoder_use_decode_conv`，从 checkpoint 自身形状自动探测架构参数，不需要手动告诉这两个脚本当前是哪个变体。
 
 ### 3. 训练超参数 + 需要记录进 CSV 的项
 

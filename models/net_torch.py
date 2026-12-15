@@ -155,10 +155,10 @@ class ResizeUpsample(nn.Module):
 
 class DecoderStage(nn.Module):
 
-    def __init__(self, in_channels: int, skip_in_channels: int, out_channels: int):
+    def __init__(self, in_channels: int, skip_in_channels: int, out_channels: int, use_decode_conv: bool = True):
         super().__init__()
 
-        self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3)
+        self.decode_conv = DecoderBlock(in_channels, in_channels, kernel_size=3) if use_decode_conv else nn.Identity()
         self.upsample = ResizeUpsample(in_channels, out_channels)
         self.proj_conv = Conv2D(skip_in_channels, out_channels, kernel_size=3, stride=1, padding=1, is_seperable=True, has_relu=True)
 
@@ -173,7 +173,8 @@ class DecoderStage(nn.Module):
 
 class Network(nn.Module):
 
-    def __init__(self, encoder_kernel_size: int = 5, encoder_num_blocks=(2, 2, 4, 4)):
+    def __init__(self, encoder_kernel_size: int = 5, encoder_num_blocks=(2, 2, 4, 4),
+                 decoder_use_decode_conv=(True, True, True, True)):
         super().__init__()
 
         self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
@@ -183,10 +184,10 @@ class Network(nn.Module):
         self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=encoder_num_blocks[3], kernel_size=encoder_kernel_size)
 
         self.encdec = Conv2D(in_channels=512, out_channels=64, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
-        self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64)
-        self.dec2 = DecoderStage(in_channels=64, skip_in_channels=128, out_channels=32)
-        self.dec3 = DecoderStage(in_channels=32, skip_in_channels=64, out_channels=32)
-        self.dec4 = DecoderStage(in_channels=32, skip_in_channels=16, out_channels=16)
+        self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64, use_decode_conv=decoder_use_decode_conv[0])
+        self.dec2 = DecoderStage(in_channels=64, skip_in_channels=128, out_channels=32, use_decode_conv=decoder_use_decode_conv[1])
+        self.dec3 = DecoderStage(in_channels=32, skip_in_channels=64, out_channels=32, use_decode_conv=decoder_use_decode_conv[2])
+        self.dec4 = DecoderStage(in_channels=32, skip_in_channels=16, out_channels=16, use_decode_conv=decoder_use_decode_conv[3])
 
         self.out0 = DecoderBlock(in_channels=16, out_channels=16, kernel_size=3)
         self.out1 = Conv2D(in_channels=16, out_channels=4, kernel_size=3, stride=1, padding=1, is_seperable=False, has_relu=False)
@@ -286,6 +287,42 @@ def drop_encoder_blocks(state_dict: dict, encoder_num_blocks) -> dict:
                 block_idx = int(key[len(prefix):].split('.', 1)[0])
                 dropped = block_idx >= encoder_num_blocks[stage_idx]
                 break
+        if not dropped:
+            converted[key] = value
+    return converted
+
+
+_DECODER_STAGE_PREFIXES = ('dec1.', 'dec2.', 'dec3.', 'dec4.')
+
+
+def infer_decoder_use_decode_conv(state_dict: dict) -> tuple:
+    """Read back, per DecoderStage, whether its decode_conv is a real DecoderBlock (has
+    weights in the checkpoint) or was dropped to nn.Identity (no params at all) -- the
+    same auto-detect role infer_encoder_kernel_size/infer_encoder_num_blocks play for the
+    encoder side. Lets scripts that load a checkpoint construct a matching
+    Network(decoder_use_decode_conv=...) instead of hardcoding all-True.
+    """
+    return tuple(
+        any(key.startswith(prefix + 'decode_conv.') for key in state_dict)
+        for prefix in _DECODER_STAGE_PREFIXES
+    )
+
+
+def drop_decoder_decode_conv(state_dict: dict, decoder_use_decode_conv) -> dict:
+    """Warm-start conversion: drop every dec{i+1}.decode_conv.* key in `state_dict` for
+    stages where decoder_use_decode_conv[i] is False -- matching `DecoderStage`'s own
+    use_decode_conv=False -> nn.Identity() (no params to load). Pure key filter, no
+    tensor values touched, same spirit as drop_encoder_blocks -- this is exactly the
+    light/ai_vp "Combo B" structural-bypass probe's dec1.decode_conv removal
+    (see PMRID_arch_mod.md's per-block ablation section), just applied to real weights
+    instead of a dummy ONNX graph.
+    """
+    converted = {}
+    for key, value in state_dict.items():
+        dropped = any(
+            key.startswith(prefix + 'decode_conv.') and not decoder_use_decode_conv[stage_idx]
+            for stage_idx, prefix in enumerate(_DECODER_STAGE_PREFIXES)
+        )
         if not dropped:
             converted[key] = value
     return converted
