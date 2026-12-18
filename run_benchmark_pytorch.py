@@ -11,6 +11,7 @@ from tqdm import tqdm
 
 from models.net_torch import (
     Network, infer_encoder_kernel_size, infer_encoder_num_blocks, infer_decoder_use_decode_conv,
+    infer_channel_widths,
 )
 from utils import RawUtils, round_half_up
 from dataset.benchmark import BenchmarkLoader, RawMeta
@@ -45,16 +46,18 @@ class Denoiser:
 
     def __init__(self, model_path: Path, ksigma: KSigma, inp_scale=256.0, device='cpu'):
         state_dict = torch.load(str(model_path), map_location=device)
-        # auto-detect encoder_kernel_size/encoder_num_blocks/decoder_use_decode_conv from
-        # the checkpoint itself (default architecture is kernel_size=5, num_blocks=
-        # (2,2,4,4), decode_conv present everywhere, but e.g. the depthwise 5x5->3x3 /
-        # block-drop / Combo B probe checkpoints differ) rather than hardcoding Network()
-        # -- see models/net_torch.py::infer_encoder_kernel_size / infer_encoder_num_blocks
-        # / infer_decoder_use_decode_conv.
+        # auto-detect encoder_kernel_size/encoder_num_blocks/decoder_use_decode_conv/
+        # channel_widths from the checkpoint itself (default architecture is kernel_size=5,
+        # num_blocks=(2,2,4,4), decode_conv present everywhere, channel_scale=1.0, but e.g.
+        # the depthwise 5x5->3x3 / block-drop / Combo B / channel-scale probe checkpoints
+        # differ) rather than hardcoding Network() -- see models/net_torch.py::
+        # infer_encoder_kernel_size / infer_encoder_num_blocks / infer_decoder_use_decode_conv
+        # / infer_channel_widths.
         net = Network(
             encoder_kernel_size=infer_encoder_kernel_size(state_dict),
             encoder_num_blocks=infer_encoder_num_blocks(state_dict),
             decoder_use_decode_conv=infer_decoder_use_decode_conv(state_dict),
+            channel_widths=infer_channel_widths(state_dict),
         )
         net.load_state_dict(state_dict)
         net.eval()

@@ -579,7 +579,7 @@ Spike 正确性：`cosine=0.999998033`，top1/top5 全部对齐，无 NaN。
 ### 网络侧实现
 
 - `models/net_torch.py`：`Network` 新增 `encoder_num_blocks=(2,2,4,4)` 参数（默认不变）；新增 `drop_encoder_blocks`（纯 key 过滤，不改任何权重数值——和 light 侧"结构性旁路"完全对应，比 `crop_encoder_depthwise_weights` 的近似热启动更精确）、`infer_encoder_num_blocks`（从 checkpoint 自身 key 反推每个 stage 的 block 数）。`run_benchmark_pytorch.py`/`export_onnx.py` 同步补上自动探测。
-- 新建 `train_blockdrop_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第26节惯例）：热启动自 `epoch_best_182`（dw3x3，第22节），`drop_encoder_blocks` 截断 enc3/enc4 到 2 个 block，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
+- 新建 `train_blockdrop_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第30节惯例）：热启动自 `epoch_best_182`（dw3x3，第22节），`drop_encoder_blocks` 截断 enc3/enc4 到 2 个 block，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
 
 ### 结果
 
@@ -662,7 +662,7 @@ torch_pretrained.ckp（原始 ConvTranspose）
 5. **一个全新方向**：decoder 侧的 `decode_conv`（整块跳过，不是拆开两个子卷积之一）里，`dec1`（两数据集都近乎无损）、`dec4`（两数据集都代价很大，-1.7~-1.9 dB 量级，和 `enc1`/`enc2` 同一档）、`dec2`/`dec3`（代价居中偏小，但 `dec2` 数据集间不一致）呈现出明显的层级差异——这是之前完全没有探测过的候选空间。
 6. **`out0` 在两个数据集上都是灾难性的**（掉分是其他候选的 5~10 倍），确认不能动，和第23节工作流程文档里"PMRID 侧已对 `out0`/全局残差做过特殊处理"的重视程度一致。
 
-**下一步**：按本文档"架构改动的标准工作流程"（第26节）第1步的流程，把 `{enc4: 再砍最后1个block, dec1.decode_conv: 整体去掉}` 这个（两数据集一致确认无损的）候选方案交给 `light` 侧做图手术 cycle 数探测，`enc3.1`/`enc3` 再砍1个 block 作为"有一定代价但可能仍然划算"的备选一并探测；`dec2.decode_conv` 因两数据集结论矛盾，暂不作为候选推进。探测产出的脚本/CSV（`ablate_blocks_pytorch.py`、scratchpad 下的 `ablation_ranking_blockdrop178*.csv`）只用于诊断排名，不代表最终要采用的架构，是否真实训练仍要等 light 侧 cycle 数据确认收益后再决定。
+**下一步**：按本文档"架构改动的标准工作流程"（第30节）第1步的流程，把 `{enc4: 再砍最后1个block, dec1.decode_conv: 整体去掉}` 这个（两数据集一致确认无损的）候选方案交给 `light` 侧做图手术 cycle 数探测，`enc3.1`/`enc3` 再砍1个 block 作为"有一定代价但可能仍然划算"的备选一并探测；`dec2.decode_conv` 因两数据集结论矛盾，暂不作为候选推进。探测产出的脚本/CSV（`ablate_blocks_pytorch.py`、scratchpad 下的 `ablation_ranking_blockdrop178*.csv`）只用于诊断排名，不代表最终要采用的架构，是否真实训练仍要等 light 侧 cycle 数据确认收益后再决定。
 
 ## 25. Combo B：真实训练结果——有轻微边缘伪色但可接受，建议采用（记录于 2026-12-15）
 
@@ -679,7 +679,7 @@ torch_pretrained.ckp（原始 ConvTranspose）
 
 - `models/net_torch.py`：`DecoderStage` 新增 `use_decode_conv: bool = True` 参数，为 `False` 时 `decode_conv` 替换为 `nn.Identity()`（和消融脚本"直接短接残差"语义完全一致）；`Network` 新增 `decoder_use_decode_conv=(True,True,True,True)` 参数，透传给 `dec1`..`dec4`。新增 `infer_decoder_use_decode_conv`（从 checkpoint 自身 key 反推每个 decoder stage 的 decode_conv 是否存在）、`drop_decoder_decode_conv`（纯 key 过滤热启动转换，不改任何权重数值，和 `drop_encoder_blocks` 同一手法）。`run_benchmark_pytorch.py`/`export_onnx.py` 同步补上自动探测。
 - Combo B 具体配置：`encoder_num_blocks` 从已采用的 `(2,2,2,2)` 再砍到 `(2,2,1,1)`（enc3/enc4 各再砍最后一个 block，复用第23节就有的 `drop_encoder_blocks`，只是砍得更深），加上 `decoder_use_decode_conv=(False,True,True,True)`（`dec1.decode_conv` 整体去掉）。
-- 新建 `train_comboB_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第26节惯例）：热启动自 `epoch_best_178`（blockdrop，第23节），`drop_encoder_blocks` 截断 enc3/enc4 到 1 个 block，`drop_decoder_decode_conv` 去掉 `dec1.decode_conv`，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
+- 新建 `train_comboB_pytorch.py`（独立脚本，不改 `train_pytorch.py`，同第30节惯例）：热启动自 `epoch_best_178`（blockdrop，第23节），`drop_encoder_blocks` 截断 enc3/enc4 到 1 个 block，`drop_decoder_decode_conv` 去掉 `dec1.decode_conv`，**全网络一起训练**（不冻结任何层），200 epoch，`--batch-size 4 --learning-rate 1e-4`，数据集 `dataset/SID_Sony_raw`。
 
 ### 结果
 
@@ -710,7 +710,179 @@ torch_pretrained.ckp（原始 ConvTranspose）
 
 产出文件：`train_comboB_pytorch.py`（训练脚本）、`run_comboB_training.ps1`（后台启动器）、`models/checkpoints_comboB/epoch_best_186.ckp`、`models/comboB_best186_fp16_256x256.onnx`（fp16 导出）。
 
-## 26. 架构改动的标准工作流程（从第20~23节沉淀出来的可复用模板，记录于 2026-12-11；**本章固定放在文档最后一节，后续新架构改动的结果章节插在本章之前，不要接在本章后面**）
+### 附：当前（Combo B 之后）网络结构通道数一览（记录于 2026-12-15）
+
+从第19节 ResizeUpsample 开始到本节 Combo B 为止，历次已采用的架构改动动的都是 kernel_size / block 数量 / 是否保留 `decode_conv`，**通道数本身从未改动过**——下表是当前完整架构的通道数快照，供后续"减通道数"方向（第23节"减通道数/减 block 数：原理和实现方式"一节提到、尚未探测的方向）参考基线。
+
+输入：4 通道（packed RGGB）。
+
+| 模块 | 输入通道 | 输出通道 | 说明 |
+|---|---|---|---|
+| `conv0` | 4 | 16 | 稠密 3×3 |
+| `enc1` | 16 | 64 | mid=16（=64/4），block 数 2 |
+| `enc2` | 64 | 128 | mid=32（=128/4），block 数 2 |
+| `enc3` | 128 | 256 | mid=64（=256/4），block 数 1（Combo B 后） |
+| `enc4` | 256 | 512 | mid=128（=512/4），block 数 1（Combo B 后） |
+| `encdec` | 512 | 64 | depthwise 3×3，瓶颈层（最低分辨率处） |
+| `dec1` | 64（+ skip 256） | 64 | `decode_conv` 已去掉（Combo B） |
+| `dec2` | 64（+ skip 128） | 32 | |
+| `dec3` | 32（+ skip 64） | 32 | |
+| `dec4` | 32（+ skip 16） | 16 | |
+| `out0` | 16 | 16 | depthwise 3×3，`DecoderBlock` |
+| `out1` | 16 | 4 | 稠密 3×3，预测残差 |
+
+输出：4 通道（`pred = inp + x`，和输入做残差相加）。
+
+`EncoderStage(in, out, num_blocks)` 内部每个 block 的 `mid_channels = out_channels // 4`（inverted-residual 风格），第一个 block stride=2 做下采样换通道，其余 block stride=1、通道数不变。`DecoderStage` 的 `skip_in_channels` 来自对称的 encoder 阶段输出（`dec1` 接 `enc3` 的 256 通道，`dec2` 接 `enc2` 的 128，`dec3` 接 `enc1` 的 64，`dec4` 接 `conv0` 的 16），`proj_conv` 先把 skip 的通道数投影到和 `upsample` 输出一致后再相加。这组 `16→64→128→256→512`（encoder）/ `64→32→32→16`（decoder）的通道配置就是第23节"减通道数"方向要动的对象，目前还没有真正探测/训练过。
+
+## 26. 减通道数：初步统一 0.75× 探测——cycle 收益明显但画质代价过大（记录于 2026-12-16）
+
+block 数这条线（Combo B，第25节）之后，轮到优先级列表里排第二的"减通道数"。为了快速验证这个方向值不值得投入，第一轮没有做逐通道重要性排序，而是用一个统一的 **0.75× 宽度倍率**先探一版（`enc2`/`enc3`/`enc4`/`encdec`/`dec1`/`dec2`/`dec3` 七个维度统一缩放，`conv0`/`enc1`/`out0`/`out1`/`dec4` 输出保持不动）。
+
+探测过程中发现并订正了一条此前记录的编译约束：`light` 的 depthwise RVM/dig2 健康路径要求 **`Co`（输出通道数）必须是 16 的倍数**，不是之前记的"`Ci`/`Co` ≥16 即可"——0.75× 缩完大多数层都干净落在 16 的倍数上，唯独原本是 32 通道的几处（`enc2` 的 mid、`dec2`/`dec3` 的宽度）缩成 24，不满足这条规则，会触发一个 SystemC timing 模型此前未暴露的调度 bug；需要把这几处从 24 就近下舍到 16（而不是上舍回 32，否则等于没砍）。
+
+**256×256、单 PE `clean-timing` 实测（dummy 截断权重）**：相对 `resize_comboB_best186`（17,458,987 cycles）快 13.4%，降到约 15,123,130 cycles（相对最初 ConvTranspose 基线累计快 39.0%）——是当时验证过的所有候选里单项收益最大的一次。
+
+但按这组统一宽度真实训练后，PSNR/SSIM 在两个数据集上都出现明显掉点（`dataset/benchmark` -0.67dB，`dataset/test` -0.34dB），主观视觉检查"较复杂纹理处彩噪和噪声残留明显可见，主观画质不可接受"——**未采用**。排查定位到部分维度（恰好是 32 通道的那几处）被"16 的倍数"取整意外多砍到实际 50%（而非设计意图的 25%），且这些层正好是画质敏感的层，证明"统一倍率"这个第一版方案本身没有逐层的数据支撑——其余层没出问题只是因为没撞上 16 对齐这条线，不代表被验证过安全。因此改为先做逐层零训练通道敏感度分析（见第28节），再决定每个维度各自的缩减倍数，而不是继续在统一倍率上打补丁。
+
+## 27. 意外发现：`encdec` 瓶颈支路的 ReLU 恒为零，从项目最原始的 checkpoint 就已如此——暂不处理，先记录（记录于 2026-12-17）
+
+### 背景：第26节逐层敏感度分析过程中发现的异常
+
+按用户要求，准备在 `resize_comboB_best186` 上做逐层零训练通道敏感度分析（`light_and_ai_vp.md`"减通道数：从一刀切倍率到逐层敏感度分析"一节，方案同第24节的逐 block 消融，细粒度到"某个维度的 top-K 通道"）。新建 `channel_sensitivity_pytorch.py`，对每个候选维度按权重 L2 范数给通道排序，屏蔽（置零）排名靠后的通道，测 PSNR/SSIM 掉多少。
+
+初次全量扫描（10 个维度 × 4 个保留比例 × 2 个数据集）中，`enc2`/`enc3` 系列维度都测出了正常、有信息量的敏感度曲线，但 **`enc4_out`/`enc4_mid` 在所有保留比例下都和 baseline 逐位精确相同**（不是接近，是完全相同的浮点数）——这不正常，顺藤摸瓜排查出了下面的发现。
+
+### 根因：`encdec` 的输出，过 ReLU 后恒为零
+
+逐层手动跑 `conv0→enc1→enc2→enc3→enc4→encdec` 并在每一步打印中间张量，定位到：`encdec` 自己的 `pointwise` 卷积输出（ReLU 之前）在真实网络输入下全程是深度负值（典型跨度 **-2.5 到 -100**），不管怎么扰动 `enc4`（实测扰动幅度最高达 ±51），过完 `encdec` 自己的 ReLU 之后都会被截成 0——`encdec` 的输出张量**逐位精确为全零**，这也是为什么 `enc4`（它唯一的下游消费者就是 `encdec`）对最终输出完全不敏感：`enc4` 的值变化确实会改变 `encdec` ReLU 之前的值（实测最高 ±51.6 的扰动），但无论怎么变都跨不过 0 这条线。
+
+**这不是这个项目训练过程造成的——从项目最原始的上游 checkpoint 开始就已经如此**，逐代验证：
+
+| checkpoint | `dataset/test` | `dataset/benchmark` |
+|---|---|---|
+| `torch_pretrained.ckp`（最原始，本项目所有架构改动之前） | 全零 | 全零 |
+| `resize_upsample_unfrozen_best235`（第一次架构改动后，第19节） | 全零 | 全零 |
+| `resize_dw3x3_best182`（第22节） | 全零 | 全零 |
+| `resize_blockdrop_best178`（第23节） | 全零 | 全零 |
+| `resize_comboB_best186`（第25节，当前已采用） | 全零 | 全零 |
+
+六代 checkpoint、两个数据集、全部样本，没有一个例外——说明这不是某次训练把它"训死"的，上游发布的最原始权重，跑在本项目标准的 KSigma + inp_scale 预处理下，这条支路的输出本来就已经是全零。具体是上游原始模型训练时确实有冗余容量从未被用上，还是上游训练时的标定/输入分布和本项目实际使用的 KSigma 标定不完全一致导致这条支路的激活范围整体偏移进了 ReLU 死区，目前没有定论，但不影响"现在、在这套标定下，它确实没有在起作用"这个结论本身。
+
+### 对精度/部署路径的稳健性验证
+
+用户追问了这个发现是否只在 `.ckp`（PyTorch fp32）上成立、对实际 release 给 ai_vp 的 fp16 ONNX 是否依然成立——额外做了三层验证，结果完全一致：
+
+1. PyTorch fp32（`.ckp` 直接跑）——全零。
+2. PyTorch fp16（`net.half()`）——全零。
+3. **真正 release 给 ai_vp 的那份 fp16 ONNX，直接用 onnxruntime 跑**（把 `/encdec/relu/Relu_output_0` 这个节点通过 `onnx.helper.make_tensor_value_info` 加成额外 graph output，和真实部署路径完全一致，不是近似）——**全零**。
+
+结论稳健：`encdec` 的 ReLU 前数值深度为负（-2.5~-100 量级），远超 fp16 舍入误差和通道级扰动（±51 量级）能越过零点的范围，所以这个结论对精度（fp32/fp16）、对怎么改 `enc4` 都不敏感，不是测量误差或个别样本的巧合。
+
+### 结论：记录在案，暂不处理
+
+这条发现指向一个比"减通道数"更彻底的优化空间——`enc4` + `encdec` 整条支路理论上可以完全删除，对输出没有数值影响（不是近似无损，是数学上精确相等，因为它现在的真实贡献就是精确的零）。但**按用户要求，暂不删除这条支路**，本节只做记录；后续如果决定处理，需要注意：`encdec` 的输出虽然恒为零，但 `dec1.upsample.conv`（`ResizeUpsample` 的 1×1 卷积，带 bias）接收这个全零输入后，输出退化为一个纯粹的逐通道常数（卷积核权重部分完全不起作用，只有 bias 项起作用）——这个常数会通过 `DecoderStage.forward` 的 `x + y` 原样加到 `proj_conv(skip)` 的输出上，真正删除这条支路时需要把这个常数偏置项保留下来（比如直接把 `dec1.upsample.conv.bias` 吸收成一个可学习的逐通道常数项），而不能简单粗暴地把 `enc4`/`encdec`/`dec1.upsample.conv` 的权重连同 bias 一起清空，否则会引入一个目前被掩盖、但实际存在的真实数值偏移。
+
+这次新建的诊断脚本（`channel_sensitivity_pytorch.py`）和本节的排查过程已经验证过可以正确复用于后续处理这条支路，或者继续完成第26节原本请求的逐层敏感度分析（跳过已知无意义的 `enc4_out`/`enc4_mid`/`encdec_out` 三个维度）。
+
+## 28. 逐层通道敏感度分析：完整结果——定位到真正的安全区和危险区（记录于 2026-12-17）
+
+### 背景：放弃"一刀切倍率"，按方案三直接做逐层敏感度分析
+
+第26节"减通道数 0.75×"真实训练后画质代价明显，根因排查指向"统一倍率"这个第一版方案本身没有数据支撑——`enc3`/`enc4`/`encdec`/`dec1` 没出问题只是因为没撞上 16 对齐这条线，不代表它们被验证过安全。用户明确要求跳过"在 0.75× 上打补丁"，直接参照 `light_and_ai_vp.md`"减通道数：从一刀切倍率到逐层敏感度分析"一节的方法论、第24节逐 block 消融同款手法，对每个维度单独测敏感度，不假设所有层该用同一个比例。
+
+### 方法：`channel_sensitivity_pytorch.py`（新建脚本）
+
+在 `resize_comboB_best186`（当前已采用架构，channel_scale=1.0 的原始宽度）上，对每个候选维度：
+1. 按该维度所有"生产者"卷积层（见下）的权重 L2 范数给通道排序（标准的 filter-pruning 重要性度量：某个输出通道的生产权重整体幅值越小，说明这一路径写入该通道的信号本来就弱，不管下游想读多少都读不到真东西）。
+2. 对几个候选保留比例（0.875/0.75/0.625/0.5），把排名靠后的通道在**所有生产者层**上同时置零（weight+bias 一起清零，而不是只改一层）——因为同一个 `out_channels` 空间可能由多层叠加写入（比如 encoder block 的 `conv2.pointwise` + `proj.pointwise`，decoder 的 `upsample.conv` + `proj_conv.pointwise`），只清一层会被其余层"补"回非零值，测不出真实的裁剪效果。
+3. 跑真实 PSNR/SSIM（不重新训练），两个数据集都测（`dataset/test` 8样本、`dataset/benchmark` 39样本），和第24节一样交叉验证排名稳定性。
+4. 脚本支持增量写 CSV（每跑完一个评估立刻落盘），因为全量扫描（7维度×4比例×2数据集）要跑 2~3 小时，防止中途被打断丢失已有进度——这是训练脚本"每个 epoch 都存一次 checkpoint"同一个道理在诊断脚本上的应用。
+
+候选维度覆盖 `enc2`/`enc3`（out+mid）、`dec1`/`dec2`/`dec3`（out）共 7 个——**`enc4_out`/`enc4_mid`/`encdec_out` 这 3 个维度跳过未测**，因为排查过程中发现并在第27节记录：`encdec` 的输出过自己的 ReLU 后恒为全零，`enc4` 的任何改动对最终输出都不产生数值影响，对这 3 个维度做敏感度测试没有意义（测哪个保留比例都会显示和 baseline 逐位相同）。
+
+### 结果：两个数据集都测了，`dataset/benchmark`（39样本）趋势更干净
+
+| 维度 | 原始宽度 | keep=0.875 | keep=0.75 | keep=0.625 | keep=0.5 |
+|---|---|---|---|---|---|
+| `enc3_mid` | 64 | -0.025dB | -0.026dB | -0.029dB | -0.040dB |
+| `enc3_out` | 256 | -0.015dB | -0.030dB | -0.034dB | -0.055dB |
+| `dec1_out` | 64 | -0.052dB | -0.061dB | -0.077dB | -0.090dB |
+| `dec2_out` | 32 | -0.087dB | **-0.352dB** | -0.531dB | -0.765dB |
+| `enc2_mid` | 32 | -0.304dB | -0.589dB | -0.658dB | -0.795dB |
+| `enc2_out` | 128 | -0.436dB | -0.808dB | -1.062dB | -1.247dB |
+| `dec3_out` | 32 | **-0.452dB** | **-1.409dB** | -1.995dB | -2.356dB |
+
+（以上为 `dataset/benchmark` 39 样本的 ΔPSNR，相对各自 baseline 39.7081dB；`dataset/test` 8 样本的趋势方向基本一致，但噪声更大、断崖出现得更靠后——比如 `dec2_out`/`dec3_out` 在 8 样本上要到 keep=0.75 才看出明显代价，39 样本在 keep=0.875 就已经看出来，统计显著性明显更高，应以 `dataset/benchmark` 为准。完整数据见 scratchpad 下的 `channel_sensitivity_full.csv`。）
+
+### 结论：定位到真正的安全区和危险区，完整解释了第26节的失败
+
+- **真正安全**：`enc3_out`、`enc3_mid`——砍到 50% 代价都在 -0.04~-0.06dB 量级，和噪声差不多。印证了 Combo B（第23/25节）优先选 `enc3`/`enc4` 做深度裁剪这个方向本身是对的。
+- **轻度安全**：`dec1_out`——代价随比例温和线性增长，50% 时也只有 -0.09dB。
+- **不安全，不该用统一倍率处理**：`enc2_out`、`enc2_mid`、`dec2_out`、`dec3_out`。其中 **`dec3_out` 是目前测过的所有候选里最敏感的一个**——哪怕只砍 12.5%（keep=0.875）就已经掉 0.45dB，从 0.875 到 0.75 之间有全表最陡的一次断崖（-0.45dB → -1.41dB）。
+
+这组结果完整解释了第26节"一刀切 0.75×"为什么在纹理区域翻车：当时因为"Co 必须是 16 的倍数"这条约束，`enc2_mid`/`dec2_out`/`dec3_out` 被意外多砍到 50%（而不是设计意图的 25%），而这次逐层分析证明——**这三层恰恰是除了 `enc2_out` 之外最不能碰的几个维度**，`dec2_out`/`dec3_out` 又正好是解码路径里分辨率较高、直接负责纹理细节重建的两层。换句话说，第26节踩的坑不是"运气不好撞上了 16 对齐"，而是"运气不好撞上的、恰好是真正敏感的那几层"——`enc3_out`/`enc3_mid` 如果也被类似的取整问题多砍一倍，大概率不会造成可感知的画质影响，但这次是反过来。
+
+### 后续
+
+本节只记录完整的敏感度数据和排名结论，**具体用哪组目标宽度去真实训练，按用户要求留待后续讨论再定**，不在本节下结论。候选方向上，`enc3_out`/`enc3_mid`（必要时加 `dec1_out`）是目前唯一有数据支撑、值得继续推进的"安全"通道缩减组合；`enc2`/`dec2`/`dec3` 系列在没有进一步（比如逐通道而非整层级别的）精细化处理之前，不建议再用统一比例裁剪。
+
+基于这份数据，讨论了减通道数接下来具体可以怎么走（记录于 2026-12-17），按优先级排序：
+
+1. **非一刀切的通道缩减方案（最直接，建议优先做）**：只砍已验证安全的维度——`enc3_out`/`enc3_mid` 砍到 50%，`dec1_out` 可以温和砍到 75%（代价 -0.061dB）甚至 50%（-0.090dB），`enc2`/`dec2`/`dec3` 系列全部保持原宽度不动。这是目前唯一有数据支撑、风险可控的组合，下一步是把这组具体目标宽度交给 `light` 侧做图手术 cycle 探测——因为只动了 3 个维度（而不是第26节一刀切时的全部 10 个），cycle 收益大概率明显小于当初"全砍 0.75×"的 13.4%，需要先看 light 侧数据再判断是否值得投入真实训练。
+2. **处理第27节那条已经死透的 `enc4`+`encdec` 支路（目前唯一的零代价选项）**：这不是"代价很小"，是数学上精确无损——这条支路目前真实贡献就是精确的零，删除它不需要重新训练去验证画质，收益很可能比方案1的通道缩减还大。和方案1正交，两者可以独立推进、互不影响；**但按用户要求暂不处理，列在这里只是作为候选记录，不代表近期会动它**。
+
+当前倾向：先走方案1，因为风险最低，而且和方案2（死分支处理）正交，可以独立推进。方案1 的真实训练结果见第29节。
+
+## 29. 减通道数方案1（非一刀切）：真实训练结果——有轻微边缘彩噪但可接受，建议采用（记录于 2026-12-18）
+
+### 背景
+
+第28节逐层敏感度分析定位到 `enc3_out`/`enc3_mid`/`dec1_out` 是唯一有数据支撑、可以放心缩减的维度（50% 保留时代价都在 -0.04~-0.09dB），`enc2_out`/`enc2_mid`/`dec2_out`/`dec3_out` 不安全、保持原宽度不动——这是第28节"后续"小节讨论的方案1。本节是方案1的真实训练结果。
+
+### 网络侧实现：复用第26节的 `channel_scale` 基础设施，不新建文件
+
+按用户要求，直接在第26节统一 0.75× 实验用过的脚本/代码上改，不新建文件：
+
+- `models/net_torch.py::compute_channel_widths` 新增 `overrides: dict` 参数——某个维度在 `overrides` 里指定了自己的缩放倍率时优先于全局的 `channel_scale`，没指定的维度沿用 `channel_scale`（默认 1.0，即不缩放）。不传 `overrides` 时行为和第26节完全一致，向后兼容。
+- `train_channelscale_pytorch.py`：把原来单一的 `--channel-scale`（默认 0.75，施加于全部 7 个维度）改成 `--channel-scale`（默认改为 1.0）+ `--channel-scale-overrides`（默认就是方案1的 `enc3_out=0.5 enc3_mid=0.5 dec1_out=0.5`），其余训练逻辑（warm-start 链路、每 epoch 存档、best 追踪、CSV 记录）完全没动。
+- `run_channelscale_training.ps1`：同步更新启动参数，输出目录换成新的 `models/checkpoints_channelscale_partial`（第26节那次统一 0.75× 的 `models/checkpoints_channelscale/` 已被手动清理，两次实验产物不混用）。
+- sanity check 确认 `compute_channel_widths(1.0, overrides={'enc3_out':0.5,'enc3_mid':0.5,'dec1_out':0.5})` 精确算出 `enc3_out=128, enc3_mid=32, dec1_out=32`（均为 16 的整数倍，不触发第26节踩过的取整坑），其余 7 个维度保持原宽度。
+
+热启动同样来自 `epoch_best_186`（Combo B，第25节），`--batch-size 4 --learning-rate 1e-4 --num-epoch 200`，数据集 `dataset/SID_Sony_raw`。
+
+### 结果
+
+**loss/色偏趋势**：warm-start 后首个 epoch loss 0.744（比第26节统一 0.75× 那次的 1.17 健康得多——这次裁剪温和很多，权重截断损失的信息更少），best epoch 152（loss 0.7036）。`bias_B` 全程稳定在 ~0.139，没有新的色偏问题。
+
+**PSNR/SSIM**（`epoch_best_152` 导出的 fp16 onnx，`tile_infer.py` 切块推理，和 Combo B 的历史数字走同一条 pipeline）：
+
+| 架构 | `dataset/benchmark`（39样本） | `dataset/test`（8样本） |
+|---|---|---|
+| Combo B（`epoch_best_186`，第25节，同口径） | 39.71 dB / 0.9348 | 32.24 dB / 0.9007 |
+| + 方案1 非一刀切缩放（`epoch_best_152`，本次） | **39.41 dB / 0.9318**（-0.30dB） | **32.26 dB / 0.9013**（基本持平） |
+
+`dataset/benchmark` 上掉了约 0.30dB，比第26节统一 0.75× 的代价（-0.67dB）小了一半左右，`dataset/test` 上基本看不出差异。这个代价比第28节零训练敏感度分析单独预测的量级（三层各自只有 -0.04~-0.09dB）要大，说明三个维度同时裁剪、叠加真实训练后的权重变化，比零训练软屏蔽测出来的独立代价有叠加效应——零训练敏感度数据是排名/方向性参考，不是真实代价的精确预测，这一点和第24节 block 消融的性质一致。
+
+**主观视觉检查**：`dataset/test` 可视化（存在 scratchpad，未保留在仓库中）经用户目测确认：**边缘彩噪仍然会加重一点，但在可接受的范围**。
+
+### 结论：有轻微代价，用户确认可接受，建议采用
+
+综合 PSNR/SSIM 代价明显小于第26节统一方案、且用户确认主观画质可接受，**方案1（`enc3_out`/`enc3_mid`/`dec1_out` 砍到 50%，其余维度不动）建议采用**。下一步按第30节第1步的流程，把这组目标宽度交给 `light` 侧做图手术 cycle 探测——预期收益小于第26节统一 0.75× 的 13.4%（因为只动了 3/10 个维度），需要 light 侧实测数据确认是否值得。目前确认的热启动链更新为：
+
+```
+torch_pretrained.ckp（原始 ConvTranspose）
+  → epoch_best_235（ResizeUpsample，第19节）
+  → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
+  → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，第23节，已采用）
+  → epoch_best_186（+ encoder block 数 [2,2,2,2]→[2,2,1,1] + dec1.decode_conv 去掉（Combo B），第25节，已采用）
+  → epoch_best_152（+ 通道数方案1：enc3_out/enc3_mid/dec1_out 砍到 50%，本节，已采用）
+  → （下一个候选改动，待定）
+```
+
+产出文件：`train_channelscale_pytorch.py`（复用并修改，非新建）、`run_channelscale_training.ps1`（复用并修改，非新建）、`models/checkpoints_channelscale_partial/epoch_best_152.ckp`、`models/channelscale_partial_best152_fp16_256x256.onnx`（fp16 导出）。第26节统一 0.75× 实验的 checkpoint 目录（`models/checkpoints_channelscale/`）和 fp16 导出已手动清理，不再保留。
+
+## 30. 架构改动的标准工作流程（从第20~23节沉淀出来的可复用模板，记录于 2026-12-11；**本章固定放在文档最后一节，后续新架构改动的结果章节插在本章之前，不要接在本章后面**）
 
 这几次改动（Resize、encoder depthwise kernel size、encoder block 数）每次都是同一套流程，后续任何类似的架构改动（减通道数、提早下采样……）都按这个来，不用每次重新摸索；偏离这套流程踩过的坑也记在这里，避免重复踩。
 
@@ -728,7 +900,7 @@ torch_pretrained.ckp（原始 ConvTranspose）
 ### 2. 每次训练都是新写一个独立脚本，从上一个已采用架构的权重热启动
 
 - **不修改 `train_pytorch.py`**——它保持最朴素的从零训练入口。查过 git 历史，`train_pytorch.py` 在 ResizeUpsample/PixelShuffle 那轮架构改动期间也从未被改过，这不是新规矩，是本来就有的惯例。
-- 每个架构改动对应一个独立的 `train_<改动名>_pytorch.py`（目前已有 `train_resize_upsample_pytorch.py`、`train_dw3x3_pytorch.py`、`train_blockdrop_pytorch.py`、`train_comboB_pytorch.py`），只从 `train_pytorch.py`/`train_resize_upsample_pytorch.py` **import** 已有的函数（`add_data_aug_args`/`build_data_aug_options`/`get_loss_l1`/`load_bias_check_sample`/`compute_channel_bias`），不往这两个文件里塞新逻辑。
+- 每个架构改动对应一个独立的 `train_<改动名>_pytorch.py`（目前已有 `train_resize_upsample_pytorch.py`、`train_dw3x3_pytorch.py`、`train_blockdrop_pytorch.py`、`train_comboB_pytorch.py`、`train_channelscale_pytorch.py`），只从 `train_pytorch.py`/`train_resize_upsample_pytorch.py` **import** 已有的函数（`add_data_aug_args`/`build_data_aug_options`/`get_loss_l1`/`load_bias_check_sample`/`compute_channel_bias`），不往这两个文件里塞新逻辑。
 - 除非改动本身只涉及一个新增算子（像最早 ResizeUpsample 那次，只需要训练新的 `upsample.conv`，其余层冻结），否则**全网络一起训练，不冻结任何层**——dw3x3/block 数这两次改动都动到了之前一直冻结的 encoder 本身，必须参与训练。
 - **热启动链**：每次都从"上一个已经确定要采用的架构"的 best checkpoint 开始，不是从随机初始化、也不是从头回到最初的 `torch_pretrained.ckp`。目前的链条：
 
@@ -738,10 +910,13 @@ torch_pretrained.ckp（原始 ConvTranspose）
     → epoch_best_182（+ encoder depthwise 5×5→3×3，第22节，已采用）
     → epoch_best_178（+ encoder block 数 [2,2,4,4]→[2,2,2,2]，第23节，已采用）
     → epoch_best_186（+ encoder block 数 [2,2,2,2]→[2,2,1,1] + dec1.decode_conv 去掉（Combo B），第25节，已采用）
+    → epoch_best_152（+ 通道数方案1：enc3_out/enc3_mid/dec1_out 砍到 50%，第29节，已采用）
     → （下一个候选改动，待定）
   ```
 
-- 权重形状不匹配的部分，用 `models/net_torch.py` 里对应的转换函数做热启动——`crop_encoder_depthwise_weights`（kernel 裁小，center-crop，近似热启动）、`drop_encoder_blocks`（block 变少，纯 key 过滤，不改任何权重数值，是精确的，不是近似）、`drop_decoder_decode_conv`（decoder 某个 stage 的 decode_conv 整体去掉，同样是纯 key 过滤，不改任何权重数值），需要的话可以叠加使用；其余权重原样加载，不重新初始化。`run_benchmark_pytorch.py`/`export_onnx.py` 都配了对应的 `infer_encoder_kernel_size`/`infer_encoder_num_blocks`/`infer_decoder_use_decode_conv`，从 checkpoint 自身形状自动探测架构参数，不需要手动告诉这两个脚本当前是哪个变体。
+  第26节曾先试过一版统一 0.75× 缩放全部 7 个维度，真实训练后画质代价过大，未采用；第28节逐层敏感度分析定位到只有 `enc3_out`/`enc3_mid`/`dec1_out` 真正安全，第29节按这个非一刀切组合重新训练后被采用，取代了第26节那次被放弃的尝试，不是在其基础上叠加。
+
+- 权重形状不匹配的部分，用 `models/net_torch.py` 里对应的转换函数做热启动——`crop_encoder_depthwise_weights`（kernel 裁小，center-crop，近似热启动）、`drop_encoder_blocks`（block 变少，纯 key 过滤，不改任何权重数值，是精确的，不是近似）、`drop_decoder_decode_conv`（decoder 某个 stage 的 decode_conv 整体去掉，同样是纯 key 过滤，不改任何权重数值）、`crop_channel_weights`（通道数变少，按目标形状逐张量截断前 N 个通道，近似热启动，不是精确的——参见第29节），需要的话可以叠加使用；其余权重原样加载，不重新初始化。`run_benchmark_pytorch.py`/`export_onnx.py` 都配了对应的 `infer_encoder_kernel_size`/`infer_encoder_num_blocks`/`infer_decoder_use_decode_conv`/`infer_channel_widths`，从 checkpoint 自身形状自动探测架构参数，不需要手动告诉这两个脚本当前是哪个变体。
 
 ### 3. 训练超参数 + 需要记录进 CSV 的项
 

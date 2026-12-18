@@ -59,12 +59,21 @@ class EncoderBlock(nn.Module):
         return self.relu(x)
 
 
-def EncoderStage(in_channels: int, out_channels: int, num_blocks: int, kernel_size: int = 5):
+def EncoderStage(in_channels: int, out_channels: int, num_blocks: int, kernel_size: int = 5, mid_channels: int = None):
+    # mid_channels defaults to out_channels // 4 (the original inverted-residual ratio);
+    # an explicit override is needed for channel_scale != 1.0 (see Network.__init__ below),
+    # since out_channels there is itself a width-scaled-and-16-rounded value and re-deriving
+    # mid as out_channels // 4 from it would NOT reproduce the same 16-rounding light's
+    # channel-scale probe applied to mid independently (both happen to coincide for every
+    # width in this network's original channel table, but computing mid_channels explicitly
+    # keeps that an intentional fact, not an accident this function silently relies on).
+    if mid_channels is None:
+        mid_channels = out_channels // 4
 
     blocks = [
         EncoderBlock(
             in_channels=in_channels,
-            mid_channels=out_channels//4,
+            mid_channels=mid_channels,
             out_channels=out_channels,
             stride=2,
             kernel_size=kernel_size,
@@ -74,7 +83,7 @@ def EncoderStage(in_channels: int, out_channels: int, num_blocks: int, kernel_si
         blocks.append(
             EncoderBlock(
                 in_channels=out_channels,
-                mid_channels=out_channels//4,
+                mid_channels=mid_channels,
                 out_channels=out_channels,
                 stride=1,
                 kernel_size=kernel_size,
@@ -174,20 +183,38 @@ class DecoderStage(nn.Module):
 class Network(nn.Module):
 
     def __init__(self, encoder_kernel_size: int = 5, encoder_num_blocks=(2, 2, 4, 4),
-                 decoder_use_decode_conv=(True, True, True, True)):
+                 decoder_use_decode_conv=(True, True, True, True), channel_scale: float = 1.0,
+                 channel_widths: dict = None):
         super().__init__()
 
-        self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
-        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=encoder_num_blocks[0], kernel_size=encoder_kernel_size)
-        self.enc2 = EncoderStage(in_channels=64, out_channels=128, num_blocks=encoder_num_blocks[1], kernel_size=encoder_kernel_size)
-        self.enc3 = EncoderStage(in_channels=128, out_channels=256, num_blocks=encoder_num_blocks[2], kernel_size=encoder_kernel_size)
-        self.enc4 = EncoderStage(in_channels=256, out_channels=512, num_blocks=encoder_num_blocks[3], kernel_size=encoder_kernel_size)
+        # channel_widths overrides channel_scale when given explicitly (e.g. to exactly
+        # reconstruct an existing checkpoint's architecture via infer_channel_widths,
+        # where the per-layer widths may not all correspond to one single scale factor --
+        # see compute_channel_widths' docstring for why). channel_scale is the convenient
+        # knob for fresh construction (training-script CLI, light's dummy probe).
+        widths = channel_widths if channel_widths is not None else compute_channel_widths(channel_scale)
 
-        self.encdec = Conv2D(in_channels=512, out_channels=64, kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
-        self.dec1 = DecoderStage(in_channels=64, skip_in_channels=256, out_channels=64, use_decode_conv=decoder_use_decode_conv[0])
-        self.dec2 = DecoderStage(in_channels=64, skip_in_channels=128, out_channels=32, use_decode_conv=decoder_use_decode_conv[1])
-        self.dec3 = DecoderStage(in_channels=32, skip_in_channels=64, out_channels=32, use_decode_conv=decoder_use_decode_conv[2])
-        self.dec4 = DecoderStage(in_channels=32, skip_in_channels=16, out_channels=16, use_decode_conv=decoder_use_decode_conv[3])
+        self.conv0 = Conv2D(in_channels=4, out_channels=16, kernel_size=3, padding=1, stride=1, is_seperable=False, has_relu=True)
+        # conv0/enc1 (and enc1's own mid_channels) are never channel-scaled -- enc1's mid
+        # is already pinned at 16 (64 // 4), the smallest width `light`'s Co%16==0
+        # depthwise constraint allows, so any further scaling here has nowhere to go.
+        self.enc1 = EncoderStage(in_channels=16, out_channels=64, num_blocks=encoder_num_blocks[0], kernel_size=encoder_kernel_size)
+        self.enc2 = EncoderStage(in_channels=64, out_channels=widths['enc2_out'], num_blocks=encoder_num_blocks[1], kernel_size=encoder_kernel_size, mid_channels=widths['enc2_mid'])
+        self.enc3 = EncoderStage(in_channels=widths['enc2_out'], out_channels=widths['enc3_out'], num_blocks=encoder_num_blocks[2], kernel_size=encoder_kernel_size, mid_channels=widths['enc3_mid'])
+        self.enc4 = EncoderStage(in_channels=widths['enc3_out'], out_channels=widths['enc4_out'], num_blocks=encoder_num_blocks[3], kernel_size=encoder_kernel_size, mid_channels=widths['enc4_mid'])
+
+        self.encdec = Conv2D(in_channels=widths['enc4_out'], out_channels=widths['encdec_out'], kernel_size=3, padding=1, stride=1, is_seperable=True, has_relu=True)
+        self.dec1 = DecoderStage(in_channels=widths['encdec_out'], skip_in_channels=widths['enc3_out'], out_channels=widths['dec1_out'], use_decode_conv=decoder_use_decode_conv[0])
+        self.dec2 = DecoderStage(in_channels=widths['dec1_out'], skip_in_channels=widths['enc2_out'], out_channels=widths['dec2_out'], use_decode_conv=decoder_use_decode_conv[1])
+        # dec3's skip_in_channels is enc1's output (64) -- enc1 is never scaled, so this
+        # stays a literal 64 regardless of channel_scale, same reasoning as conv0/enc1 above.
+        self.dec3 = DecoderStage(in_channels=widths['dec2_out'], skip_in_channels=64, out_channels=widths['dec3_out'], use_decode_conv=decoder_use_decode_conv[2])
+        # dec4's output (16, feeding out0/out1's fixed 16-channel input) and its skip
+        # (conv0's unscaled 16 channels) are never scaled either -- only dec4's input
+        # (coming from dec3) changes, and only because dec3's own output did; this is
+        # inheritance, not an independent scaling choice (see light_and_ai_vp.md's
+        # "减通道数：实操方案与第一版探测" section).
+        self.dec4 = DecoderStage(in_channels=widths['dec3_out'], skip_in_channels=16, out_channels=16, use_decode_conv=decoder_use_decode_conv[3])
 
         self.out0 = DecoderBlock(in_channels=16, out_channels=16, kernel_size=3)
         self.out1 = Conv2D(in_channels=16, out_channels=4, kernel_size=3, stride=1, padding=1, is_seperable=False, has_relu=False)
@@ -325,6 +352,117 @@ def drop_decoder_decode_conv(state_dict: dict, decoder_use_decode_conv) -> dict:
         )
         if not dropped:
             converted[key] = value
+    return converted
+
+
+# Base (channel_scale=1.0) widths of every layer the "减通道数" probe touches -- see
+# light_and_ai_vp.md's "减通道数：实操方案与第一版探测" section. conv0/enc1 (and enc1's own
+# mid), dec4's output/skip, and out0/out1 are deliberately absent -- they're pinned (see
+# Network.__init__'s comments for why) and never scaled.
+_CHANNEL_SCALE_BASE_WIDTHS = {
+    'enc2_out': 128, 'enc2_mid': 32,
+    'enc3_out': 256, 'enc3_mid': 64,
+    'enc4_out': 512, 'enc4_mid': 128,
+    'encdec_out': 64,
+    'dec1_out': 64,
+    'dec2_out': 32,
+    'dec3_out': 32,
+}
+
+
+def _scale_channels_to_16(c: int, scale: float) -> int:
+    """Scale a channel count by `scale`, then floor to the nearest multiple of 16 if the
+    scaled result isn't already one. `light`'s depthwise RVM/dig2 codegen path requires
+    Co % 16 == 0 (not just Co >= 16, as an earlier version of this repo's docs claimed --
+    see light_and_ai_vp.md's "减通道数" section for how this was actually discovered: a
+    SystemC timing-model crash on values that land on 24, not a Spike/compile failure).
+    Floors rather than rounds-to-nearest so a value that lands on 24 goes to 16, not back
+    up to 32 -- rounding up would silently cancel the intended reduction.
+    """
+    scaled = round(c * scale)
+    if scaled % 16 != 0:
+        scaled = (scaled // 16) * 16
+    return scaled
+
+
+def compute_channel_widths(channel_scale: float = 1.0, overrides: dict = None) -> dict:
+    """Compute every channel_scale-affected layer's width, applied to
+    _CHANNEL_SCALE_BASE_WIDTHS. This is the convenient path for FRESH construction
+    (training-script CLI, light's dummy probe) -- at channel_scale=1.0 with no overrides it
+    reproduces this network's original hardcoded widths exactly (every one of them is
+    already a multiple of 16). Loading an EXISTING checkpoint should use
+    infer_channel_widths instead (see its docstring for why a single scale factor doesn't
+    always round-trip from already-trained widths).
+
+    `overrides`, if given, is a {dim_name: scale} dict -- a dim named here uses its own
+    scale instead of `channel_scale`, so e.g. compute_channel_widths(1.0, overrides=
+    {'enc3_out': 0.5, 'enc3_mid': 0.5, 'dec1_out': 0.5}) scales only those three dims and
+    leaves every other dim at its original width. This is the non-uniform, per-layer-
+    informed scaling PMRID_arch_mod.md 第28节"方案1" calls for (only touching dims the
+    per-layer sensitivity analysis found safe), as opposed to the single blanket
+    channel_scale that 第26节 found had no per-layer justification.
+    """
+    overrides = overrides or {}
+    return {
+        name: _scale_channels_to_16(base, overrides.get(name, channel_scale))
+        for name, base in _CHANNEL_SCALE_BASE_WIDTHS.items()
+    }
+
+
+def infer_channel_widths(state_dict: dict) -> dict:
+    """Read back the actual per-layer widths a checkpoint was trained with, directly from
+    its own tensor shapes -- the same auto-detect role infer_encoder_kernel_size/
+    infer_encoder_num_blocks/infer_decoder_use_decode_conv play for the other architecture
+    knobs. Deliberately does NOT try to reconstruct a single channel_scale float and re-
+    derive widths from compute_channel_widths: _scale_channels_to_16's floor-to-16
+    correction doesn't apply uniformly (e.g. dec2_out/dec3_out at scale=0.75 round down to
+    16, implying a locally different effective scale than enc2_out's clean 96), so reading
+    widths straight from the checkpoint is the only way that's exactly right for an
+    arbitrary already-trained checkpoint. Each key picked below is present regardless of
+    encoder_num_blocks/decoder_use_decode_conv (block 0's `proj`/`conv1` and every
+    DecoderStage's `upsample.conv` always exist).
+    """
+    return {
+        'enc2_out': state_dict['enc2.0.proj.pointwise.weight'].shape[0],
+        'enc2_mid': state_dict['enc2.0.conv1.pointwise.weight'].shape[0],
+        'enc3_out': state_dict['enc3.0.proj.pointwise.weight'].shape[0],
+        'enc3_mid': state_dict['enc3.0.conv1.pointwise.weight'].shape[0],
+        'enc4_out': state_dict['enc4.0.proj.pointwise.weight'].shape[0],
+        'enc4_mid': state_dict['enc4.0.conv1.pointwise.weight'].shape[0],
+        'encdec_out': state_dict['encdec.pointwise.weight'].shape[0],
+        'dec1_out': state_dict['dec1.upsample.conv.weight'].shape[0],
+        'dec2_out': state_dict['dec2.upsample.conv.weight'].shape[0],
+        'dec3_out': state_dict['dec3.upsample.conv.weight'].shape[0],
+    }
+
+
+def crop_channel_weights(state_dict: dict, target_state_dict: dict) -> dict:
+    """Warm-start conversion for a channel_scale change: crop every tensor in `state_dict`
+    to match `target_state_dict`'s shapes (from a freshly constructed
+    Network(channel_scale=...).state_dict(), or any other target architecture) by taking
+    the first N elements along each dimension that shrank. This is the same "dummy
+    truncation" light's channel-scale probe used (scripts/pmrid_channel_scale_probe_
+    surgery.py) -- take the first N input/output channels of every affected weight/bias
+    tensor -- applied here to real pretrained weights instead of placeholder ones. An
+    approximate warm start (throws away the rest of each tensor, like
+    crop_encoder_depthwise_weights' spatial center-crop), not an exact reparameterization
+    -- unlike drop_encoder_blocks/drop_decoder_decode_conv, which are pure key filters that
+    never touch surviving values. Generic over which layers actually changed shape (no
+    hardcoded list of affected module names) -- it just compares shapes key by key against
+    whatever target architecture was actually constructed.
+    """
+    converted = {}
+    for key, target_tensor in target_state_dict.items():
+        if key not in state_dict:
+            raise KeyError(f'{key!r} present in target architecture but missing from source state_dict')
+        src = state_dict[key]
+        if src.shape == target_tensor.shape:
+            converted[key] = src
+            continue
+        assert src.dim() == target_tensor.dim(), \
+            f'{key}: rank mismatch {tuple(src.shape)} vs {tuple(target_tensor.shape)}'
+        slices = tuple(slice(0, min(s, t)) for s, t in zip(src.shape, target_tensor.shape))
+        converted[key] = src[slices].contiguous()
     return converted
 
 

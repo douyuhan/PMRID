@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from models.net_torch import (
     Network, infer_encoder_kernel_size, infer_encoder_num_blocks, infer_decoder_use_decode_conv,
+    infer_channel_widths,
 )
 
 # same defaults as run_benchmark_pytorch.py/tile_infer.py's KSigma(...) instantiation
@@ -59,13 +60,14 @@ def parse_args():
 
 def load_net(model_path: Path) -> Network:
     state_dict = torch.load(str(model_path), map_location='cpu')
-    # auto-detect encoder_kernel_size/encoder_num_blocks/decoder_use_decode_conv from the
-    # checkpoint itself -- see run_benchmark_pytorch.py::Denoiser for the same fix and why
-    # it's needed.
+    # auto-detect encoder_kernel_size/encoder_num_blocks/decoder_use_decode_conv/
+    # channel_widths from the checkpoint itself -- see run_benchmark_pytorch.py::Denoiser
+    # for the same fix and why it's needed.
     net = Network(
         encoder_kernel_size=infer_encoder_kernel_size(state_dict),
         encoder_num_blocks=infer_encoder_num_blocks(state_dict),
         decoder_use_decode_conv=infer_decoder_use_decode_conv(state_dict),
+        channel_widths=infer_channel_widths(state_dict),
     )
     net.load_state_dict(state_dict)
     return net.eval()
